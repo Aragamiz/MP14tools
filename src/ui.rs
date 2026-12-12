@@ -1,4 +1,4 @@
-﻿//! Settings window.
+//! Settings window.
 //!
 //! Built on `eframe`/`egui`, styled to sit comfortably next to Windows 11's own
 //! settings pages: Segoe UI for Latin text with Microsoft YaHei as the CJK
@@ -55,8 +55,6 @@ pub struct SettingsApp {
     /// `working` once the matching "确定" button is pressed.
     light_pending: i32,
     deep_pending: i32,
-    /// Latest 省电体检 result; empty until the button is pressed.
-    check_rows: Vec<crate::eco_check::Row>,
 }
 
 impl SettingsApp {
@@ -90,7 +88,6 @@ impl SettingsApp {
             window_decorated: false,
             light_pending,
             deep_pending,
-            check_rows: Vec::new(),
         }
     }
 
@@ -481,7 +478,7 @@ impl SettingsApp {
         page_header(
             ui,
             "显示与省电",
-            "档位切换、当前显示器、Windows 省电设置，一张页面管完。",
+            "自动档位切换、当前显示器、后台进程效率模式。",
         );
 
         self.master_switches_card(ui);
@@ -489,12 +486,6 @@ impl SettingsApp {
         self.profiles_card(ui);
         ui.add_space(CARD_GAP);
         self.monitors_card(ui);
-        ui.add_space(CARD_GAP);
-        if self.working.eco_setup.enabled {
-            self.battery_card(ui);
-            ui.add_space(CARD_GAP);
-        }
-        self.eco_card(ui);
         ui.add_space(CARD_GAP);
         self.efficiency_card(ui);
         ui.add_space(CARD_GAP);
@@ -514,10 +505,6 @@ impl SettingsApp {
                 ui.add_space(12.0);
                 changed |= ui
                     .checkbox(&mut self.working.efficiency.enabled, "后台进程效率模式")
-                    .changed();
-                ui.add_space(12.0);
-                changed |= ui
-                    .checkbox(&mut self.working.eco_setup.enabled, "Windows 省电设置与电池卡片")
                     .changed();
             });
         });
@@ -695,54 +682,6 @@ impl SettingsApp {
         });
     }
 
-    /// Live battery state: what the pack is doing right now.
-    fn battery_card(&mut self, ui: &mut egui::Ui) {
-        card(ui, Some("电池"), |ui| {
-            match crate::battery::cached() {
-                Some(battery) => {
-                    let mut parts: Vec<String> = Vec::new();
-                    parts.push(if battery.on_ac {
-                        "交流电".to_string()
-                    } else {
-                        "电池供电".to_string()
-                    });
-                    if let Some(percent) = battery.percent {
-                        parts.push(format!("电量 {percent}%"));
-                    }
-                    if battery.discharging {
-                        if let Some(rate) = battery.rate_mw {
-                            parts.push(format!("放电 {:.1} W", rate as f32 / 1000.0));
-                        }
-                    } else if battery.charging {
-                        if let Some(rate) = battery.rate_mw {
-                            parts.push(format!("充电 {:.1} W", rate as f32 / 1000.0));
-                        }
-                    }
-                    if let Some(seconds) = battery.estimated_seconds {
-                        parts.push(format!("预计剩余 {}", format_span(seconds)));
-                    }
-                    ui.label(egui::RichText::new(parts.join("   ·   ")).size(13.5));
-
-                    if let (Some(remaining), Some(full)) =
-                        (battery.remaining_mwh, battery.full_mwh)
-                    {
-                        ui.add_space(4.0);
-                        hint(
-                            ui,
-                            &format!(
-                                "当前容量 {:.1} / {:.1} Wh",
-                                remaining as f32 / 1000.0,
-                                full as f32 / 1000.0
-                            ),
-                        );
-                    }
-                }
-                None => hint(ui, "没有读到电池（台式机或电池未上报状态）。"),
-            }
-            hint(ui, "数据由电池固件上报，约每 2 秒刷新；插电时不显示放电功率。");
-        });
-    }
-
     /// Windows 11 efficiency mode applied to background processes.
     fn efficiency_card(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
@@ -802,285 +741,6 @@ impl SettingsApp {
         if changed {
             self.working.efficiency = efficiency;
             self.mark_dirty();
-        }
-    }
-
-    /// Windows power-scheme settings, written by the elevated helper script.
-    fn eco_card(&mut self, ui: &mut egui::Ui) {
-        let mut changed = false;
-        let eco = self.working.eco_setup.clone();
-        let mut enabled = eco.enabled;
-        let mut cpu = eco.cpu_max_percent as i32;
-        let mut brightness = eco.brightness_percent as i32;
-        let mut screen_off = eco.screen_off_seconds as i32;
-        let mut threshold = eco.saver_threshold_percent as i32;
-        let mut turbo = eco.disable_turbo;
-        let mut aspm = eco.max_pcie_aspm;
-        let mut wifi = eco.wifi_max_saving;
-        let mut epp = eco.epp_percent as i32;
-        let mut parking = eco.core_parking;
-        let mut parking_pct = eco.core_parking_percent as i32;
-        let mut passive = eco.passive_cooling;
-        let mut adaptive = eco.adaptive_brightness;
-        let mut dim = eco.dim_seconds as i32;
-        let mut sleep = eco.sleep_seconds as i32;
-        let mut mode_eco = eco.power_mode_eco;
-        let mut apply_clicked = false;
-        let mut undo_clicked = false;
-        let mut check_clicked = false;
-        let check_rows = self.check_rows.clone();
-
-        card(ui, Some("Windows 省电设置"), |ui| {
-            changed |= ui
-                .checkbox(&mut enabled, "启用 Windows 省电设置与体检")
-                .changed();
-            if !enabled {
-                hint(ui, "已关闭；勾选上方开关即可展开并应用电源方案设置。");
-                return;
-            }
-            ui.add_space(4.0);
-            hint(
-                ui,
-                "这些值写进 Windows 电源方案，只在电池供电时生效（插电时 Windows 自动恢复原样）。\
-                 写入需要管理员权限，由提权辅助脚本完成。",
-            );
-            ui.add_space(10.0);
-
-            egui::Grid::new("eco-grid")
-                .num_columns(2)
-                .spacing(egui::vec2(20.0, 10.0))
-                .show(ui, |ui| {
-                    ui.label("最大处理器状态");
-                    changed |= ui
-                        .add(egui::Slider::new(&mut cpu, 10..=100).suffix(" %"))
-                        .changed();
-                    ui.end_row();
-
-                    ui.label("显示器亮度档位");
-                    changed |= ui
-                        .add(egui::Slider::new(&mut brightness, 0..=100).suffix(" %"))
-                        .changed();
-                    ui.end_row();
-
-                    ui.label("关屏时间");
-                    changed |= ui
-                        .add(egui::Slider::new(&mut screen_off, 30..=1800).suffix(" 秒"))
-                        .changed();
-                    ui.end_row();
-
-                    ui.label("节电模式自动开启阈值");
-                    changed |= ui
-                        .add(egui::Slider::new(&mut threshold, 0..=100).suffix(" %"))
-                        .changed();
-                    ui.end_row();
-                });
-
-            ui.add_space(8.0);
-            changed |= ui
-                .checkbox(&mut turbo, "关闭睿频加速（省电明显，重载会变慢）")
-                .changed();
-            changed |= ui
-                .checkbox(&mut aspm, "PCIe 链接状态电源管理：最大省电")
-                .changed();
-            changed |= ui
-                .checkbox(&mut wifi, "无线网卡省电：最高")
-                .changed();
-
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new("更多省电项").strong());
-            hint(ui, "同样只在电池供电时生效；改完要点下面的「应用省电设置」。");
-
-            egui::Grid::new("eco-grid-2")
-                .num_columns(2)
-                .spacing(egui::vec2(20.0, 10.0))
-                .show(ui, |ui| {
-                    ui.label("处理器能效偏好");
-                    changed |= ui
-                        .add(egui::Slider::new(&mut epp, 0..=100).suffix(" %"))
-                        .on_hover_text("0 = 性能优先，100 = 能效优先")
-                        .changed();
-                    ui.end_row();
-
-                    ui.label("核心停放");
-                    ui.horizontal(|ui| {
-                        changed |= ui
-                            .checkbox(&mut parking, "启用")
-                            .on_hover_text("电池下让更多核心保持停放，减少唤醒")
-                            .changed();
-                        changed |= ui
-                            .add_enabled(
-                                parking,
-                                egui::Slider::new(&mut parking_pct, 0..=100).suffix(" %"),
-                            )
-                            .on_hover_text("允许保持未停放的核心比例，越低越激进")
-                            .changed();
-                    });
-                    ui.end_row();
-
-                    ui.label("屏幕变暗超时");
-                    changed |= ui
-                        .add(egui::Slider::new(&mut dim, 0..=600).suffix(" 秒"))
-                        .on_hover_text("0 = 不改这一项；变暗发生在关屏之前")
-                        .changed();
-                    ui.end_row();
-
-                    ui.label("睡眠超时");
-                    changed |= ui
-                        .add(egui::Slider::new(&mut sleep, 0..=7200).suffix(" 秒"))
-                        .on_hover_text("0 = 不改这一项")
-                        .changed();
-                    ui.end_row();
-                });
-
-            ui.add_space(6.0);
-            changed |= ui
-                .checkbox(&mut passive, "电池下风扇策略：被动散热（先降频再提速风扇）")
-                .changed();
-            changed |= ui
-                .checkbox(&mut adaptive, "自适应亮度（使用环境光传感器）")
-                .changed();
-            changed |= ui
-                .checkbox(&mut mode_eco, "电池下电源模式：最佳能效")
-                .on_hover_text("写入电源模式的电池档；拔电后生效")
-                .changed();
-
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(8.0);
-
-            let script = eco.resolved_script();
-            let script_ok = script.is_file();
-            ui.horizontal(|ui| {
-                apply_clicked = ui
-                    .add_enabled(script_ok, egui::Button::new("应用省电设置"))
-                    .clicked();
-                undo_clicked = ui
-                    .add_enabled(script_ok, egui::Button::new("撤销（恢复原方案）"))
-                    .clicked();
-                ui.add_space(4.0);
-                check_clicked = ui
-                    .button("省电体检")
-                    .on_hover_text("对照系统里实际存储的电源方案值，逐项检查")
-                    .clicked();
-                ui.add_space(4.0);
-                if script_ok {
-                    ui.label(
-                        egui::RichText::new("辅助脚本就绪")
-                            .size(12.0)
-                            .color(egui::Color32::from_rgb(0x2E, 0x9E, 0x5B)),
-                    );
-                } else {
-                    ui.label(
-                        egui::RichText::new("找不到辅助脚本")
-                            .size(12.0)
-                            .color(egui::Color32::from_rgb(0xD1, 0x74, 0x2B)),
-                    );
-                }
-            });
-            hint(ui, "应用时会弹一次 UAC（系统设为「从不通知」则静默完成）。");
-            if !script_ok {
-                hint(ui, &format!("期望的脚本位置：{}", script.display()));
-            }
-
-            let log = config::EcoSetupConfig::log_path();
-            match std::fs::read_to_string(&log).map(|text| text.trim_start_matches('\u{feff}').to_string()) {
-                Ok(text) => {
-                    ui.add_space(8.0);
-                    egui::CollapsingHeader::new("最近一次写入输出")
-                        .id_salt("eco-output")
-                        .show(ui, |ui| {
-                            for line in text.lines().rev().take(12).collect::<Vec<_>>().iter().rev() {
-                                ui.label(
-                                    egui::RichText::new((*line).to_string()).size(12.0).weak(),
-                                );
-                            }
-                        });
-                }
-                Err(_) => {
-                    ui.add_space(6.0);
-                    hint(ui, "还没有应用记录；应用之后脚本输出会显示在这里。");
-                }
-            }
-
-            if !check_rows.is_empty() {
-                ui.add_space(8.0);
-                egui::CollapsingHeader::new("省电体检结果")
-                    .id_salt("eco-check")
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        for row in &check_rows {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(if row.ok { "✓" } else { "✗" }).color(
-                                        if row.ok {
-                                            egui::Color32::from_rgb(0x2E, 0x9E, 0x5B)
-                                        } else {
-                                            egui::Color32::from_rgb(0xD1, 0x74, 0x2B)
-                                        },
-                                    ),
-                                );
-                                ui.label(egui::RichText::new(&row.name).size(12.0));
-                                ui.label(egui::RichText::new(&row.detail).size(12.0).weak());
-                            });
-                        }
-                    });
-            }
-        });
-
-        if changed {
-            self.working.eco_setup.enabled = enabled;
-            self.working.eco_setup.cpu_max_percent = cpu.clamp(10, 100) as u16;
-            self.working.eco_setup.brightness_percent = brightness.clamp(0, 100) as u16;
-            self.working.eco_setup.screen_off_seconds = screen_off.clamp(30, 3600) as u32;
-            self.working.eco_setup.saver_threshold_percent = threshold.clamp(0, 100) as u16;
-            self.working.eco_setup.disable_turbo = turbo;
-            self.working.eco_setup.max_pcie_aspm = aspm;
-            self.working.eco_setup.wifi_max_saving = wifi;
-            self.working.eco_setup.epp_percent = epp.clamp(0, 100) as u16;
-            self.working.eco_setup.core_parking = parking;
-            self.working.eco_setup.core_parking_percent = parking_pct.clamp(0, 100) as u16;
-            self.working.eco_setup.passive_cooling = passive;
-            self.working.eco_setup.adaptive_brightness = adaptive;
-            self.working.eco_setup.dim_seconds = dim.clamp(0, 600) as u32;
-            self.working.eco_setup.sleep_seconds = sleep.clamp(0, 86400) as u32;
-            self.working.eco_setup.power_mode_eco = mode_eco;
-            self.mark_dirty();
-        }
-
-        if apply_clicked {
-            // The helper runs through `powershell -File`, where `-Switch:$false`
-            // cannot be passed reliably: the default-on options take 1/0 and the
-            // default-off switches are only written when they are on.
-            let flag = |on: bool, name: &str| if on { format!(" {name}") } else { String::new() };
-            let args = format!(
-                "-CpuMaxPercent {cpu} -BrightnessPercent {brightness} -ScreenOffSeconds {screen_off} \
-                 -SaverThresholdPercent {threshold} -DisableTurbo {turbo} -MaxPcieAspm {aspm} -WifiMaxSaving {wifi} \
-                 -EppPercent {epp} -CoreParkingPercent {parking_pct} \
-                 -DimSeconds {dim} -SleepSeconds {sleep} -PowerModeEco {mode_eco}{parking}{passive}{adaptive}",
-                turbo = turbo as u8,
-                aspm = aspm as u8,
-                wifi = wifi as u8,
-                mode_eco = mode_eco as u8,
-                parking = flag(parking, "-CoreParking"),
-                passive = flag(passive, "-PassiveCooling"),
-                adaptive = flag(adaptive, "-AdaptiveBrightness"),
-            );
-            self.status = match run_eco_script(&eco.resolved_script(), &args) {
-                Ok(()) => "已请求写入省电设置（看下面的输出）".to_string(),
-                Err(error) => format!("无法启动辅助脚本：{error}"),
-            };
-        }
-        if undo_clicked {
-            self.status = match run_eco_script(&eco.resolved_script(), "-Undo") {
-                Ok(()) => "已请求撤销省电设置".to_string(),
-                Err(error) => format!("无法启动辅助脚本：{error}"),
-            };
-        }
-        if check_clicked {
-            self.check_rows = crate::eco_check::run(&self.working.eco_setup);
-            self.status = "省电体检完成".to_string();
         }
     }
 
@@ -2073,17 +1733,6 @@ fn nav_item(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
     response
 }
 
-/// "5 小时 12 分" / "42 分钟" for a span of seconds.
-fn format_span(seconds: u32) -> String {
-    let hours = seconds / 3600;
-    let minutes = (seconds % 3600) / 60;
-    if hours > 0 {
-        format!("{hours} 小时 {minutes} 分")
-    } else {
-        format!("{minutes} 分钟")
-    }
-}
-
 /// Green when `ok`, muted red when not; shared by every status indicator.
 fn status_color(ok: bool) -> egui::Color32 {
     if ok {
@@ -2374,48 +2023,4 @@ pub fn run(shared: Arc<Shared>) -> eframe::Result<()> {
         options,
         Box::new(move |context| Ok(Box::new(SettingsApp::new(context, shared)))),
     )
-}
-
-/// Run the power-scheme helper elevated.
-///
-/// Windows shows the consent prompt unless UAC is set to "never notify"; the
-/// helper writes its own output to a log file that the 省电 page displays,
-/// because the elevated console window closes immediately.
-fn run_eco_script(script: &std::path::Path, extra: &str) -> Result<(), String> {
-    use windows::core::PCWSTR;
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-    // `-File` with a fixed policy instead of `-Command` with a bypass: the script
-    // is a local file, so RemoteSigned runs it, and the script writes its own
-    // log to `-LogPath` for the 省电 page.
-    let log = config::EcoSetupConfig::log_path();
-    let command = format!(
-        "-NoProfile -ExecutionPolicy RemoteSigned -File \"{}\" -LogPath \"{}\" {}",
-        script.display(),
-        log.display(),
-        extra
-    );
-
-    let operation = crate::win::wide("runas");
-    let file = crate::win::wide("powershell.exe");
-    let parameters = crate::win::wide(&command);
-
-    let result = unsafe {
-        ShellExecuteW(
-            None,
-            PCWSTR(operation.as_ptr()),
-            PCWSTR(file.as_ptr()),
-            PCWSTR(parameters.as_ptr()),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-
-    // ShellExecuteW reports values <= 32 as errors; anything above is a handle.
-    let code = result.0 as isize;
-    if code <= 32 {
-        return Err(format!("ShellExecute 返回 {code}"));
-    }
-    Ok(())
 }

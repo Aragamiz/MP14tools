@@ -551,105 +551,6 @@ impl OsdConfig {
     }
 }
 
-/// The Windows power-scheme settings the settings window's "省电" page applies.
-///
-/// These live in the active power plan and need administrator rights, so the
-/// page only stores the values here and hands them to `mp14-eco-setup.ps1`
-/// (elevated) when the user presses apply.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(default)]
-pub struct EcoSetupConfig {
-    /// Master switch for the Windows power-saving settings card.
-    pub enabled: bool,
-    /// Battery-side maximum processor state, in percent.
-    pub cpu_max_percent: u16,
-    /// Battery-side display brightness index, in percent.
-    pub brightness_percent: u16,
-    /// Seconds of inactivity before the display turns off on battery.
-    pub screen_off_seconds: u32,
-    /// Battery percentage at which Windows turns battery saver on.
-    pub saver_threshold_percent: u16,
-    /// Disable turbo boost while on battery.
-    pub disable_turbo: bool,
-    /// Set PCIe link state power management to maximum savings.
-    pub max_pcie_aspm: bool,
-    /// Set the wireless adapter's power saving mode to maximum.
-    pub wifi_max_saving: bool,
-    /// Battery-side processor energy performance preference: 0 leans towards
-    /// performance, 100 towards power saving.
-    pub epp_percent: u16,
-    /// Park processor cores more aggressively while on battery.
-    pub core_parking: bool,
-    /// Share of cores that may stay unparked while core parking is on.
-    pub core_parking_percent: u16,
-    /// Prefer passive cooling (slow down before spinning the fan) on battery.
-    pub passive_cooling: bool,
-    /// Let the ambient light sensor adjust the display brightness on battery.
-    pub adaptive_brightness: bool,
-    /// Seconds before the display dims on battery; 0 leaves it alone.
-    pub dim_seconds: u32,
-    /// Seconds before the machine sleeps on battery; 0 leaves it alone.
-    pub sleep_seconds: u32,
-    /// Switch the battery power mode to "best power efficiency".
-    pub power_mode_eco: bool,
-    /// Helper script to run; empty means the copy next to the configuration
-    /// file (which is where the installer puts it).
-    pub script: String,
-}
-
-impl Default for EcoSetupConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            cpu_max_percent: 50,
-            brightness_percent: 40,
-            screen_off_seconds: 60,
-            saver_threshold_percent: 40,
-            disable_turbo: true,
-            max_pcie_aspm: true,
-            wifi_max_saving: true,
-            epp_percent: 80,
-            core_parking: false,
-            core_parking_percent: 25,
-            passive_cooling: false,
-            adaptive_brightness: false,
-            dim_seconds: 30,
-            sleep_seconds: 900,
-            power_mode_eco: true,
-            script: String::new(),
-        }
-    }
-}
-
-impl EcoSetupConfig {
-    pub fn normalize(&mut self) {
-        self.cpu_max_percent = self.cpu_max_percent.clamp(10, 100);
-        self.brightness_percent = self.brightness_percent.clamp(0, 100);
-        self.screen_off_seconds = self.screen_off_seconds.clamp(30, 3600);
-        self.saver_threshold_percent = self.saver_threshold_percent.clamp(0, 100);
-        self.epp_percent = self.epp_percent.clamp(0, 100);
-        self.core_parking_percent = self.core_parking_percent.clamp(0, 100);
-        self.dim_seconds = self.dim_seconds.clamp(0, 600);
-        self.sleep_seconds = self.sleep_seconds.clamp(0, 86400);
-        self.script = self.script.trim().to_string();
-    }
-
-    /// Where the helper script is: the configured path, else the copy that
-    /// lives next to the configuration file.
-    pub fn resolved_script(&self) -> PathBuf {
-        if self.script.is_empty() {
-            data_dir().join("mp14-eco-setup.ps1")
-        } else {
-            PathBuf::from(self.script.clone())
-        }
-    }
-
-    /// Where the helper script's output is captured, for the settings window.
-    pub fn log_path() -> PathBuf {
-        data_dir().join("eco-apply.log")
-    }
-}
-
 /// Root configuration object.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
@@ -667,8 +568,6 @@ pub struct Config {
     pub display: DisplayConfig,
     /// Refresh-rate / HDR profiles, driven by the battery-saver switch.
     pub profiles: ProfilesConfig,
-    /// Power-scheme values the "省电" page applies through the helper script.
-    pub eco_setup: EcoSetupConfig,
     pub oem_keys: Vec<OemKey>,
 }
 
@@ -685,7 +584,6 @@ impl Default for Config {
             haptics: HapticsConfig::default(),
             display: DisplayConfig::default(),
             profiles: ProfilesConfig::default(),
-            eco_setup: EcoSetupConfig::default(),
             oem_keys: default_oem_keys(),
         }
     }
@@ -703,7 +601,6 @@ impl Config {
         self.haptics.normalize();
         self.display.normalize();
         self.profiles.normalize();
-        self.eco_setup.normalize();
         for key in &mut self.oem_keys {
             if let Some(short) = legacy_overlong_oem_prefix(&key.report_hex) {
                 key.report_hex = short.to_string();
@@ -910,7 +807,6 @@ mod tests {
         let loaded = normalized(&text);
         let defaults = Config::default();
         assert_eq!(loaded.profiles, defaults.profiles);
-        assert_eq!(loaded.eco_setup, defaults.eco_setup);
         assert_eq!(loaded.haptics, defaults.haptics);
         assert_eq!(loaded.display, defaults.display);
     }
@@ -1019,7 +915,6 @@ mod tests {
                 "osd": { "duration_ms": 0 },
                 "efficiency": { "interval_ms": 10, "ignore": [" chrome.exe ", "", "  "] },
                 "profiles": { "poll_ms": 1 },
-                "eco_setup": { "cpu_max_percent": 1, "screen_off_seconds": 5, "script": "  " },
                 "display": { "internal_refresh_rate": 144 }
             }"#,
         );
@@ -1027,9 +922,6 @@ mod tests {
         assert_eq!(config.efficiency.interval_ms, 1000);
         assert_eq!(config.efficiency.ignore, vec!["chrome.exe".to_string()]);
         assert_eq!(config.profiles.poll_ms, 500);
-        assert_eq!(config.eco_setup.cpu_max_percent, 10);
-        assert_eq!(config.eco_setup.screen_off_seconds, 30);
-        assert!(config.eco_setup.script.is_empty());
         assert_eq!(config.display.internal_refresh_rate, 120);
     }
 
@@ -1069,6 +961,5 @@ mod tests {
         );
         assert_eq!(config.oem_keys[0].report_hex, "01-23-01");
         assert_eq!(config.oem_keys[1].report_hex, "01-1B");
-        assert!(!config.eco_setup.enabled);
     }
 }

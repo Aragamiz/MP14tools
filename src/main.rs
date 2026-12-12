@@ -10,12 +10,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod autostart;
-mod battery;
 mod catalog;
 mod config;
 mod console;
 mod display;
-mod eco_check;
 mod efficiency;
 mod haptics;
 mod icon;

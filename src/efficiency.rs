@@ -86,7 +86,7 @@ fn run(shared: Arc<Shared>) {
 
         std::thread::sleep(Duration::from_millis(interval_ms as u64));
 
-        let on_battery = crate::battery::cached().map(|b| !b.on_ac).unwrap_or(false);
+        let on_battery = crate::display::on_battery().unwrap_or(false);
         if !enabled || (only_battery && !on_battery) {
             if active {
                 active = false;
