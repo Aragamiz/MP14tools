@@ -207,10 +207,17 @@ fn apply(shared: &Arc<Shared>, name: &str, profile: &Profile) -> bool {
         }
     }
 
+    let label_cn = match name {
+        "high" => "插电档",
+        "medium" => "电池档",
+        "eco" => "节电模式档",
+        _ => name,
+    };
+
     let summary = if notes.is_empty() {
-        format!("{name}：无需调整")
+        format!("档位切换：{label_cn}（无需调整）")
     } else {
-        format!("{name}：{}", notes.join("，"))
+        format!("档位切换：{label_cn}（{}）", notes.join("，"))
     };
 
     crate::log::line(&format!("profiles: {summary}"));

@@ -5,13 +5,18 @@
 //! mouse button, or any combination of them".
 
 use std::mem::size_of;
+use std::os::windows::process::CommandExt;
+use std::path::Path;
 
+use windows::core::PCWSTR;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSEINPUT, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN,
     MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, VIRTUAL_KEY,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use crate::catalog::{self, MouseButton};
 use crate::config::Action;
@@ -20,10 +25,17 @@ use crate::config::Action;
 const XBUTTON1_DATA: u32 = 0x0001;
 const XBUTTON2_DATA: u32 = 0x0002;
 
-/// Send `action`. Returns a description of what was sent, or a reason why not.
+/// Send `action` (keyboard/mouse combo or program/UWP launch).
+/// Returns a description of what was executed, or a reason why not.
 pub fn send(action: &Action) -> Result<String, String> {
+    if let Some(cmd) = action.launch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let args = action.launch_args.as_deref().unwrap_or("").trim();
+        launch_program(cmd, args)?;
+        return Ok(describe(action));
+    }
+
     let Some(target) = action.target.as_deref() else {
-        return Err("未设置目标按键".to_string());
+        return Err("未设置目标动作".to_string());
     };
 
     let modifiers: Vec<u16> = action
@@ -62,8 +74,12 @@ pub fn send(action: &Action) -> Result<String, String> {
     Ok(describe(action))
 }
 
-/// Human-readable summary such as `Ctrl + Shift + 鼠标中键`.
+/// Human-readable summary such as `Ctrl + Shift + 鼠标中键` or `启动 notepad.exe`.
 pub fn describe(action: &Action) -> String {
+    if let Some(cmd) = action.launch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("启动 {}", short_launch_label(cmd));
+    }
+
     let mut parts: Vec<String> = action
         .modifiers
         .iter()
@@ -132,5 +148,113 @@ fn mouse_input(button: MouseButton, down: bool) -> INPUT {
                 dwExtraInfo: 0,
             },
         },
+    }
+}
+
+/// Launch an `.exe`, `.lnk`, URI scheme (`ms-settings:`), or UWP app (`shell:AppsFolder\...`).
+fn launch_program(target: &str, args: &str) -> Result<(), String> {
+    let verb = crate::win::wide("open");
+    let (file_w, params_w) = if target
+        .get(..17)
+        .map(|p| p.eq_ignore_ascii_case("shell:AppsFolder\\"))
+        .unwrap_or(false)
+    {
+        (crate::win::wide("explorer.exe"), crate::win::wide(target))
+    } else {
+        (crate::win::wide(target), crate::win::wide(args))
+    };
+
+    let params_ptr = if params_w.len() > 1 {
+        PCWSTR(params_w.as_ptr())
+    } else {
+        PCWSTR::null()
+    };
+
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file_w.as_ptr()),
+            params_ptr,
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = result.0 as isize;
+    if code <= 32 {
+        return Err(format!("启动失败（ShellExecute 代码 {code}）"));
+    }
+    Ok(())
+}
+
+fn short_launch_label(cmd: &str) -> String {
+    if let Some(rest) = cmd
+        .strip_prefix("shell:AppsFolder\\")
+        .or_else(|| cmd.strip_prefix("shell:appsfolder\\"))
+    {
+        return rest.split('!').next().unwrap_or(rest).to_string();
+    }
+    Path::new(cmd)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| cmd.to_string())
+}
+
+/// Enumerate installed Start-menu / UWP apps as `(DisplayName, "shell:AppsFolder\\<AppID>")`.
+pub fn list_start_apps() -> Vec<(String, String)> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let output = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-StartApps | Sort-Object Name | ForEach-Object { \"$($_.Name)`t$($_.AppID)\" }",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    let Ok(output) = output else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (name, app_id) = line.split_once('\t')?;
+            let name = name.trim();
+            let app_id = app_id.trim();
+            if name.is_empty() || app_id.is_empty() {
+                None
+            } else {
+                Some((name.to_string(), format!("shell:AppsFolder\\{app_id}")))
+            }
+        })
+        .collect()
+}
+
+/// Open a native Windows file picker for `.exe` / `.lnk` / `.bat` / `.cmd`.
+pub fn pick_program_file() -> Option<String> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = concat!(
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;",
+        "Add-Type -AssemblyName System.Windows.Forms;",
+        "$d = New-Object System.Windows.Forms.OpenFileDialog;",
+        "$d.Title = '选择要启动的程序';",
+        "$d.Filter = '程序与快捷方式 (*.exe;*.lnk;*.bat;*.cmd)|*.exe;*.lnk;*.bat;*.cmd|所有文件 (*.*)|*.*';",
+        "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }"
+    );
+    let output = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-STA", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if path.is_empty() {
+        None
+    } else {
+        Some(path)
     }
 }

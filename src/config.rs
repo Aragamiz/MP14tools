@@ -17,12 +17,31 @@ use std::path::PathBuf;
 pub struct Action {
     pub modifiers: Vec<String>,
     pub target: Option<String>,
+    /// Optional program to launch: `.exe` path, URI (`ms-settings:`), or UWP
+    /// AppUserModelId (`shell:AppsFolder\...`). Takes priority when non-empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<String>,
+    /// Optional arguments passed when launching an `.exe`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_args: Option<String>,
 }
 
 impl Action {
-    /// True when nothing would be sent.
+    /// True when neither a key/mouse target nor a program launch is configured.
     pub fn is_unset(&self) -> bool {
-        self.target.is_none()
+        let has_launch = self
+            .launch
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        self.target.is_none() && !has_launch
+    }
+
+    pub fn is_launch(&self) -> bool {
+        self.launch
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
     }
 }
 

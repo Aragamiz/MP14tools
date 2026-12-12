@@ -55,6 +55,9 @@ pub struct SettingsApp {
     /// `working` once the matching "确定" button is pressed.
     light_pending: i32,
     deep_pending: i32,
+    selected_oem_index: usize,
+    uwp_apps: Option<Vec<(String, String)>>,
+    uwp_filter: String,
 }
 
 impl SettingsApp {
@@ -88,6 +91,9 @@ impl SettingsApp {
             window_decorated: false,
             light_pending,
             deep_pending,
+            selected_oem_index: 0,
+            uwp_apps: None,
+            uwp_filter: String::new(),
         }
     }
 
@@ -432,12 +438,12 @@ impl SettingsApp {
                 if ui
                     .add_enabled(
                         official_state == crate::official_osd::OfficialOsdState::Running,
-                        egui::Button::new("冻结停止官方 OSD"),
+                        egui::Button::new("手动冻结官方 OSD"),
                     )
                     .clicked()
                 {
                     self.status = match crate::official_osd::suspend_once_elevated() {
-                        Ok(()) => "已请求冻结官方 OSDUtility.exe（防止管家服务拉起）".to_string(),
+                        Ok(()) => "已请求冻结官方 OSDUtility.exe".to_string(),
                         Err(error) => error,
                     };
                 }
@@ -456,15 +462,15 @@ impl SettingsApp {
                 }
 
                 if task_installed {
-                    if ui.button("撤销自动停止授权").clicked() {
+                    if ui.button("撤销自动冻结授权").clicked() {
                         self.status = match crate::official_osd::remove_auto_stop_task_elevated() {
-                            Ok(()) => "已请求移除自动停止计划任务".to_string(),
+                            Ok(()) => "已请求移除自动冻结计划任务".to_string(),
                             Err(error) => error,
                         };
                     }
-                } else if ui.button("授权静默自动停止（弹一次 UAC）").clicked() {
+                } else if ui.button("授权静默自动冻结（弹一次 UAC）").clicked() {
                     self.status = match crate::official_osd::install_auto_stop_task_elevated() {
-                        Ok(()) => "已请求注册自动停止计划任务".to_string(),
+                        Ok(()) => "已请求注册自动冻结计划任务".to_string(),
                         Err(error) => error,
                     };
                 }
@@ -474,17 +480,17 @@ impl SettingsApp {
             changed |= ui
                 .checkbox(
                     &mut self.working.oem_osd.auto_stop_official,
-                    "自动停止官方 OSD（程序启动或电脑管家重新拉起时自动静默停止）",
+                    "自动冻结官方 OSD（程序启动或电脑管家重新拉起时自动静默冻结）",
                 )
                 .changed();
             if self.working.oem_osd.auto_stop_official && !task_installed {
-                hint_warn(ui, "尚未授权：请先点击上方「授权静默自动停止」完成一次性 UAC 授权。");
+                hint_warn(ui, "尚未授权：请先点击上方「授权静默自动冻结」完成一次性 UAC 授权。");
             }
 
             changed |= ui
                 .checkbox(
                     &mut self.working.oem_osd.builtin_status_osd,
-                    "官方 OSD 停止后，由本工具按官方设定显示状态 OSD（大小写 / Fn 锁 / 麦克风 / 键盘背光 / Fn+K）",
+                    "官方 OSD 冻结后，由本工具按官方设定显示状态 OSD（Fn+K / F7-F10 / 管家键 / 大小写 / Fn 锁 / 麦克风 / 背光）",
                 )
                 .changed();
 
@@ -506,47 +512,261 @@ impl SettingsApp {
         });
         ui.add_space(CARD_GAP);
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for index in 0..self.working.oem_keys.len() {
-                let key = &mut self.working.oem_keys[index];
-                let title = if key.name.trim().is_empty() {
-                    format!("按键 {}", index + 1)
-                } else {
-                    key.name.clone()
-                };
-                let summary = crate::input::describe(&key.action);
-                let header = if key.enabled {
-                    format!("{title}    {summary}")
-                } else {
-                    format!("{title}    （已停用）")
-                };
-
-                egui::CollapsingHeader::new(header)
-                    .id_salt(format!("key-{index}"))
-                    .show(ui, |ui| {
-                        changed |= ui.checkbox(&mut key.enabled, "启用").changed();
-                        changed |= ui.checkbox(&mut key.press_only, "仅在按下时触发").changed();
-
-                        ui.horizontal(|ui| {
-                            ui.label("报告前缀");
-                            changed |= ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut key.report_hex)
-                                        .desired_width(260.0)
-                                        .hint_text("01-28-01"),
-                                )
-                                .changed();
-                        });
-
-                        ui.add_space(6.0);
-                        let mut action = key.action.clone();
-                        if action_editor(ui, &format!("oem-{index}"), &mut action) {
-                            key.action = action;
-                            changed = true;
-                        }
-                    });
+        if self.working.oem_keys.is_empty() {
+            hint(ui, "暂无 OEM 按键配置。");
+        } else {
+            if self.selected_oem_index >= self.working.oem_keys.len() {
+                self.selected_oem_index = 0;
             }
-        });
+
+            let available_w = ui.available_width();
+            let left_w = (available_w * 0.36).clamp(185.0, 250.0);
+            let right_w = (available_w - left_w - 14.0).max(260.0);
+
+            ui.horizontal_top(|ui| {
+                // Left column: selectable OEM key list
+                ui.allocate_ui_with_layout(
+                    egui::vec2(left_w, 380.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        card(ui, Some("选择按键"), |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("oem-left-list")
+                                .max_height(340.0)
+                                .show(ui, |ui| {
+                                    for index in 0..self.working.oem_keys.len() {
+                                        let key = &self.working.oem_keys[index];
+                                        let title = if key.name.trim().is_empty() {
+                                            format!("按键 {}", index + 1)
+                                        } else {
+                                            key.name.clone()
+                                        };
+                                        let summary = if key.enabled {
+                                            crate::input::describe(&key.action)
+                                        } else {
+                                            "已停用".to_string()
+                                        };
+                                        let selected = self.selected_oem_index == index;
+                                        let label = format!("{title}\n  {summary}");
+                                        if ui
+                                            .add_sized(
+                                                egui::vec2(ui.available_width(), 0.0),
+                                                egui::Button::selectable(selected, label),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.selected_oem_index = index;
+                                        }
+                                        ui.add_space(2.0);
+                                    }
+                                });
+                        });
+                    },
+                );
+
+                ui.add_space(10.0);
+
+                // Right column: action editor for the selected OEM key
+                let selected_idx = self.selected_oem_index;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(right_w, 380.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        let key_title = self.working.oem_keys[selected_idx].name.clone();
+                        let card_title = format!("按键功能：{key_title}");
+                        card(ui, Some(&card_title), |ui| {
+                            let key = &mut self.working.oem_keys[selected_idx];
+
+                            ui.horizontal(|ui| {
+                                changed |= ui.checkbox(&mut key.enabled, "启用此按键").changed();
+                                ui.add_space(12.0);
+                                changed |= ui
+                                    .checkbox(&mut key.press_only, "仅在按下时触发")
+                                    .changed();
+                            });
+
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label("报告前缀");
+                                changed |= ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut key.report_hex)
+                                            .desired_width(200.0)
+                                            .hint_text("01-23-01"),
+                                    )
+                                    .changed();
+                            });
+
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.add_space(8.0);
+
+                            // Action mode: 0 = None, 1 = Key/Combo, 2 = Launch Program/UWP
+                            let mut mode: u8 = if key.action.is_launch() {
+                                2
+                            } else if key.action.target.is_some() {
+                                1
+                            } else {
+                                0
+                            };
+
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(egui::RichText::new("动作类型").strong());
+                                ui.add_space(6.0);
+                                if ui.radio_value(&mut mode, 0, "不触发（仅状态 OSD）").clicked() {
+                                    key.action.target = None;
+                                    key.action.modifiers.clear();
+                                    key.action.launch = None;
+                                    key.action.launch_args = None;
+                                    changed = true;
+                                }
+                                if ui.radio_value(&mut mode, 1, "按键 / 组合键").clicked() {
+                                    key.action.launch = None;
+                                    key.action.launch_args = None;
+                                    if key.action.target.is_none() {
+                                        key.action.target = Some("F13".to_string());
+                                    }
+                                    changed = true;
+                                }
+                                if ui.radio_value(&mut mode, 2, "打开程序 (EXE / UWP)").clicked() {
+                                    key.action.target = None;
+                                    key.action.modifiers.clear();
+                                    if !key.action.is_launch() {
+                                        key.action.launch = Some("notepad.exe".to_string());
+                                    }
+                                    changed = true;
+                                }
+                            });
+
+                            ui.add_space(8.0);
+                            match mode {
+                                0 => {
+                                    hint(
+                                        ui,
+                                        "未绑定自定义动作；冻结官方 OSD 后，状态键会自动显示内置状态 OSD。",
+                                    );
+                                }
+                                1 => {
+                                    let mut action = key.action.clone();
+                                    if action_editor(ui, &format!("oem-{selected_idx}"), &mut action) {
+                                        key.action = action;
+                                        changed = true;
+                                    }
+                                }
+                                _ => {
+                                    let mut launch = key.action.launch.clone().unwrap_or_default();
+                                    let mut args =
+                                        key.action.launch_args.clone().unwrap_or_default();
+
+                                    ui.label("程序路径 / URI / UWP AppID");
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut launch)
+                                                    .desired_width((ui.available_width() - 90.0).max(160.0))
+                                                    .hint_text("如 C:\\App\\foo.exe、ms-settings: 或 shell:AppsFolder\\..."),
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                        if ui.button("选择 EXE...").clicked() {
+                                            if let Some(path) = crate::input::pick_program_file() {
+                                                launch = path;
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label("启动参数");
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut args)
+                                                    .desired_width(220.0)
+                                                    .hint_text("可选（UWP 应用留空）"),
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    });
+
+                                    ui.add_space(8.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui.button("加载已安装 UWP / 开始菜单应用").clicked() {
+                                            self.uwp_apps = Some(crate::input::list_start_apps());
+                                        }
+                                        if ui.button("测试启动").clicked() {
+                                            let preview_action = config::Action {
+                                                modifiers: Vec::new(),
+                                                target: None,
+                                                launch: Some(launch.clone()),
+                                                launch_args: if args.trim().is_empty() {
+                                                    None
+                                                } else {
+                                                    Some(args.clone())
+                                                },
+                                            };
+                                            self.status = match crate::input::send(&preview_action) {
+                                                Ok(msg) => format!("测试成功：{msg}"),
+                                                Err(err) => err,
+                                            };
+                                        }
+                                    });
+
+                                    if let Some(apps) = &self.uwp_apps {
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label("搜索应用");
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut self.uwp_filter)
+                                                    .desired_width(180.0)
+                                                    .hint_text("输入名称过滤..."),
+                                            );
+                                        });
+                                        let filter = self.uwp_filter.trim().to_lowercase();
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("uwp-app-list")
+                                            .max_height(130.0)
+                                            .show(ui, |ui| {
+                                                for (app_name, app_target) in apps {
+                                                    if !filter.is_empty()
+                                                        && !app_name.to_lowercase().contains(&filter)
+                                                    {
+                                                        continue;
+                                                    }
+                                                    let is_cur = launch == *app_target;
+                                                    if ui
+                                                        .selectable_label(is_cur, app_name)
+                                                        .clicked()
+                                                    {
+                                                        launch = app_target.clone();
+                                                        args.clear();
+                                                        changed = true;
+                                                    }
+                                                }
+                                            });
+                                    }
+
+                                    key.action.launch = if launch.trim().is_empty() {
+                                        None
+                                    } else {
+                                        Some(launch)
+                                    };
+                                    key.action.launch_args = if args.trim().is_empty() {
+                                        None
+                                    } else {
+                                        Some(args)
+                                    };
+                                }
+                            }
+                        });
+                    },
+                );
+            });
+        }
 
         if changed {
             self.mark_dirty();
