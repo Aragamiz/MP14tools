@@ -404,29 +404,53 @@ impl SettingsApp {
 
         let mut changed = false;
         let wmi_ready = self.shared.wmi_ready.load(Ordering::Relaxed);
-        let official_running = self.shared.official_osd_running.load(Ordering::Relaxed);
+        let official_state = crate::official_osd::OfficialOsdState::from_u8(
+            self.shared.official_osd_state.load(Ordering::Relaxed),
+        );
         let task_installed = self.shared.stop_task_installed.load(Ordering::Relaxed);
         let last_event = self.shared.last_oem_event();
 
         card(ui, Some("官方 OSD 接管"), |ui| {
-            status_row(
-                ui,
-                if official_running {
-                    "官方 OSD (OSDUtility.exe) 正在运行（小爱/管家键会弹官方窗口）"
-                } else {
-                    "官方 OSD (OSDUtility.exe) 已停止，由 MP14Tools 接管"
-                },
-                !official_running,
-            );
+            let (status_label, status_ok) = match official_state {
+                crate::official_osd::OfficialOsdState::Running => (
+                    "官方 OSD (OSDUtility.exe) 正在运行（小爱/管家键会弹官方窗口）",
+                    false,
+                ),
+                crate::official_osd::OfficialOsdState::Suspended => (
+                    "官方 OSD (OSDUtility.exe) 已冻结挂起，由 MP14Tools 接管",
+                    true,
+                ),
+                crate::official_osd::OfficialOsdState::Stopped => (
+                    "官方 OSD (OSDUtility.exe) 未运行，由 MP14Tools 接管",
+                    true,
+                ),
+            };
+            status_row(ui, status_label, status_ok);
             ui.add_space(6.0);
 
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(official_running, egui::Button::new("手动停止官方 OSD"))
+                    .add_enabled(
+                        official_state == crate::official_osd::OfficialOsdState::Running,
+                        egui::Button::new("冻结停止官方 OSD"),
+                    )
                     .clicked()
                 {
-                    self.status = match crate::official_osd::stop_once_elevated() {
-                        Ok(()) => "已请求停止官方 OSDUtility.exe".to_string(),
+                    self.status = match crate::official_osd::suspend_once_elevated() {
+                        Ok(()) => "已请求冻结官方 OSDUtility.exe（防止管家服务拉起）".to_string(),
+                        Err(error) => error,
+                    };
+                }
+
+                if ui
+                    .add_enabled(
+                        official_state == crate::official_osd::OfficialOsdState::Suspended,
+                        egui::Button::new("恢复官方 OSD"),
+                    )
+                    .clicked()
+                {
+                    self.status = match crate::official_osd::resume_once_elevated() {
+                        Ok(()) => "已请求恢复官方 OSDUtility.exe".to_string(),
                         Err(error) => error,
                     };
                 }

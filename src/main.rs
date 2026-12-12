@@ -45,6 +45,17 @@ use windows::Win32::UI::HiDpi::{
 const CONFIG_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 
 fn main() {
+    // One-shot elevated helper modes used to freeze/resume Xiaomi's official
+    // OSDUtility.exe without triggering XiaomiService's process-exit watchdog.
+    if std::env::args().any(|arg| arg == "--suspend-official-osd") {
+        let _ = official_osd::suspend_all();
+        return;
+    }
+    if std::env::args().any(|arg| arg == "--resume-official-osd") {
+        let _ = official_osd::resume_all();
+        return;
+    }
+
     // Claim the single-instance mutex before anything observable: a second copy
     // exits right away, and an optional console window would only flash.
     if already_running() {

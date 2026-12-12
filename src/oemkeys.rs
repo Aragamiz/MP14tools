@@ -157,9 +157,12 @@ unsafe fn handle_object(shared: &Arc<Shared>, class: &str, object: &IWbemClassOb
     if !triggered_remap
         && show_status_osd
         && !shared.is_paused()
-        && !shared
-            .official_osd_running
-            .load(std::sync::atomic::Ordering::Relaxed)
+        && !crate::official_osd::OfficialOsdState::from_u8(
+            shared
+                .official_osd_state
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+        .is_active()
     {
         if let Some(label) = crate::official_osd::status_osd_text(&report_hex) {
             shared.queue_osd(label.to_string());

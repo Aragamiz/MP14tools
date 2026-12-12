@@ -1,7 +1,7 @@
 //! State shared between the UI thread, the touchpad thread and the WMI threads.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -57,8 +57,8 @@ pub struct Shared {
     /// How many background processes the efficiency watcher currently holds in
     /// efficiency mode.
     pub efficiency_count: AtomicUsize,
-    /// True while Xiaomi's official `OSDUtility.exe` is detected running.
-    pub official_osd_running: AtomicBool,
+    /// State of Xiaomi's official `OSDUtility.exe` (`OfficialOsdState as u8`).
+    pub official_osd_state: AtomicU8,
     /// True while the elevated `MP14Tools-StopOfficialOsd` task is installed.
     pub stop_task_installed: AtomicBool,
     /// Runtime mute - flips from the tray without touching the config file.
@@ -97,7 +97,7 @@ impl Shared {
             autostart_toggle_requested: AtomicBool::new(false),
             console_toggle_requested: AtomicBool::new(false),
             efficiency_count: AtomicUsize::new(0),
-            official_osd_running: AtomicBool::new(false),
+            official_osd_state: AtomicU8::new(0),
             stop_task_installed: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             config_text: Mutex::new(String::new()),
