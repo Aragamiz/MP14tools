@@ -330,6 +330,7 @@ fn run(shared: Arc<Shared>) {
             prefer_lpe_bg,
             lpe_on_battery,
             lpe_on_saver,
+            lpe_on_dc_saving,
             lpe_on_below,
             lpe_threshold,
             lpe_match_all,
@@ -343,6 +344,7 @@ fn run(shared: Arc<Shared>) {
                 config.efficiency.prefer_lpe_for_background,
                 config.efficiency.lpe_on_battery,
                 config.efficiency.lpe_on_battery_saver,
+                config.efficiency.lpe_on_dc_power_saving,
                 config.efficiency.lpe_on_battery_below,
                 config.efficiency.lpe_battery_threshold,
                 config.efficiency.lpe_match_all,
@@ -351,6 +353,7 @@ fn run(shared: Arc<Shared>) {
                 config.efficiency.core_rules.clone(),
             ),
             Err(_) => (
+                false,
                 false,
                 false,
                 false,
@@ -381,15 +384,21 @@ fn run(shared: Arc<Shared>) {
             continue;
         }
 
+        let xm_mode = shared
+            .xiaomi_perf_mode
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let xm_power_saving = matches!(xm_mode, 0x0A | 0x02);
         let lpe_active = prefer_lpe_bg
             && evaluate_lpe_conditions(
                 lpe_on_battery,
                 lpe_on_saver,
+                lpe_on_dc_saving,
                 lpe_on_below,
                 lpe_threshold,
                 lpe_match_all,
                 on_battery,
                 crate::display::battery_saver_on().unwrap_or(false),
+                xm_power_saving,
                 crate::display::battery_percent(),
             );
 
@@ -957,19 +966,24 @@ fn key_of(name: &str) -> String {
 fn evaluate_lpe_conditions(
     on_battery_cond: bool,
     on_saver_cond: bool,
+    on_dc_saving_cond: bool,
     on_below_cond: bool,
     threshold: u8,
     match_all: bool,
     is_on_battery: bool,
     is_saver_on: bool,
+    is_xiaomi_saving: bool,
     battery_pct: Option<u8>,
 ) -> bool {
-    let mut results = Vec::with_capacity(3);
+    let mut results = Vec::with_capacity(4);
     if on_battery_cond {
         results.push(is_on_battery);
     }
     if on_saver_cond {
         results.push(is_saver_on);
+    }
+    if on_dc_saving_cond {
+        results.push(is_on_battery && (is_saver_on || is_xiaomi_saving));
     }
     if on_below_cond {
         results.push(battery_pct.map(|p| p <= threshold).unwrap_or(false));
@@ -992,14 +1006,19 @@ mod tests {
     #[test]
     fn coexisting_lpe_conditions_support_or_and_modes() {
         // No condition checked -> always active
-        assert!(evaluate_lpe_conditions(false, false, false, 50, false, false, false, Some(90)));
+        assert!(evaluate_lpe_conditions(false, false, false, false, 50, false, false, false, false, Some(90)));
         // OR mode: battery saver OR charge <= 40%
-        assert!(evaluate_lpe_conditions(false, true, true, 40, false, true, false, Some(35)));
-        assert!(evaluate_lpe_conditions(false, true, true, 40, false, false, true, Some(90)));
-        assert!(!evaluate_lpe_conditions(false, true, true, 40, false, true, false, Some(60)));
+        assert!(evaluate_lpe_conditions(false, true, false, true, 40, false, true, false, false, Some(35)));
+        assert!(evaluate_lpe_conditions(false, true, false, true, 40, false, false, true, false, Some(90)));
+        assert!(!evaluate_lpe_conditions(false, true, false, true, 40, false, true, false, false, Some(60)));
         // AND mode: on battery AND charge <= 40%
-        assert!(!evaluate_lpe_conditions(true, false, true, 40, true, false, false, Some(30)));
-        assert!(evaluate_lpe_conditions(true, false, true, 40, true, true, false, Some(30)));
+        assert!(!evaluate_lpe_conditions(true, false, false, true, 40, true, false, false, false, Some(30)));
+        assert!(evaluate_lpe_conditions(true, false, false, true, 40, true, true, false, false, Some(30)));
+        // Dual mode: unplugged + power-saving (Windows saver OR Xiaomi 0x0A/0x02)
+        assert!(!evaluate_lpe_conditions(false, false, true, false, 50, false, false, true, true, Some(80)));
+        assert!(!evaluate_lpe_conditions(false, false, true, false, 50, false, true, false, false, Some(80)));
+        assert!(evaluate_lpe_conditions(false, false, true, false, 50, false, true, true, false, Some(80)));
+        assert!(evaluate_lpe_conditions(false, false, true, false, 50, false, true, false, true, Some(80)));
     }
 
     #[test]

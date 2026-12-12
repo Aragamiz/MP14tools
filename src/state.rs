@@ -62,6 +62,9 @@ pub struct Shared {
     pub core_rule_count: AtomicUsize,
     /// State of Xiaomi's official `OSDUtility.exe` (`OfficialOsdState as u8`).
     pub official_osd_state: AtomicU8,
+    /// Last observed Xiaomi EC performance mode byte from `01-16-XX`
+    /// (`0x0A` = Battery/Eco, `0x02` = Silent, `0x09` = Smart, `0x03` = Speed, `0x04` = Beast, `0` = unknown).
+    pub xiaomi_perf_mode: AtomicU8,
     /// True while the elevated `MP14Tools-StopOfficialOsd` task is installed.
     pub stop_task_installed: AtomicBool,
     /// Runtime mute - flips from the tray without touching the config file.
@@ -102,6 +105,7 @@ impl Shared {
             efficiency_count: AtomicUsize::new(0),
             core_rule_count: AtomicUsize::new(0),
             official_osd_state: AtomicU8::new(0),
+            xiaomi_perf_mode: AtomicU8::new(0),
             stop_task_installed: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             config_text: Mutex::new(String::new()),

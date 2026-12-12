@@ -559,10 +559,13 @@ pub struct EfficiencyConfig {
     /// Also set `SetProcessDefaultCpuSets` to LPE cores for every background
     /// windowed process throttled by EcoQoS (restored when returning to foreground).
     pub prefer_lpe_for_background: bool,
-    /// Coexisting conditions for `prefer_lpe_for_background`. When all three
-    /// are false, LPE preference is always active while enabled.
+    /// Coexisting conditions for `prefer_lpe_for_background`. When all are
+    /// false, LPE preference is always active while enabled.
     pub lpe_on_battery: bool,
     pub lpe_on_battery_saver: bool,
+    /// Dual-mode condition: unplugged (on battery) AND in power-saving mode
+    /// (Windows Battery Saver OR Xiaomi EC Battery/Silent mode).
+    pub lpe_on_dc_power_saving: bool,
     pub lpe_on_battery_below: bool,
     /// Battery percentage threshold used when `lpe_on_battery_below` is true.
     pub lpe_battery_threshold: u8,
@@ -587,6 +590,7 @@ impl Default for EfficiencyConfig {
             prefer_lpe_for_background: false,
             lpe_on_battery: false,
             lpe_on_battery_saver: false,
+            lpe_on_dc_power_saving: false,
             lpe_on_battery_below: false,
             lpe_battery_threshold: 50,
             lpe_match_all: false,

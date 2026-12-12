@@ -131,6 +131,11 @@ unsafe fn handle_object(shared: &Arc<Shared>, class: &str, object: &IWbemClassOb
     let active = read_property_bool(object, "Active");
 
     let report_hex = to_hex(&report);
+    if report.len() >= 3 && report[0] == 0x01 && report[1] == 0x16 {
+        shared
+            .xiaomi_perf_mode
+            .store(report[2], std::sync::atomic::Ordering::Relaxed);
+    }
     crate::log::line(&format!("wmi {class}: active={active:?} report={report_hex}"));
     shared.set_last_oem_event(format!("{class} | Active={active:?} | {report_hex}"));
     shared.wake_ui();

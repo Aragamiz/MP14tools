@@ -1015,6 +1015,16 @@ impl SettingsApp {
                                 .changed();
                             ui.add_space(8.0);
                             changed |= ui
+                                .checkbox(
+                                    &mut efficiency.lpe_on_dc_power_saving,
+                                    "拔电+省电双模式",
+                                )
+                                .on_hover_text(
+                                    "拔掉电源且处于 Windows 节电模式或小米 Fn+K 续航/静谧模式时强制 LPE 优先",
+                                )
+                                .changed();
+                            ui.add_space(8.0);
+                            changed |= ui
                                 .checkbox(&mut efficiency.lpe_on_battery_below, "电量低于阈值时")
                                 .changed();
                         });
@@ -1035,6 +1045,7 @@ impl SettingsApp {
 
                         let checked_count = efficiency.lpe_on_battery as u8
                             + efficiency.lpe_on_battery_saver as u8
+                            + efficiency.lpe_on_dc_power_saving as u8
                             + efficiency.lpe_on_battery_below as u8;
                         if checked_count >= 2 {
                             ui.horizontal_wrapped(|ui| {
