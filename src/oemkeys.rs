@@ -115,7 +115,7 @@ fn run(shared: &Arc<Shared>, class: &str) -> windows::core::Result<()> {
             }
 
             if let Some(object) = objects[0].take() {
-                handle_object(shared, &object);
+                handle_object(shared, class, &object);
             }
         }
     }
@@ -124,13 +124,17 @@ fn run(shared: &Arc<Shared>, class: &str) -> windows::core::Result<()> {
 }
 
 /// Extract the report and the `Active` flag, then hand off to the matcher.
-unsafe fn handle_object(shared: &Arc<Shared>, object: &IWbemClassObject) {
+unsafe fn handle_object(shared: &Arc<Shared>, class: &str, object: &IWbemClassObject) {
     let Some(report) = read_property_bytes(object, "EventDetail") else {
         return;
     };
     let active = read_property_bool(object, "Active");
 
     let report_hex = to_hex(&report);
+    crate::log::line(&format!("wmi {class}: active={active:?} report={report_hex}"));
+    shared.set_last_oem_event(format!("{class} | Active={active:?} | {report_hex}"));
+    shared.wake_ui();
+
     let matched = {
         let Ok(config) = shared.config.read() else {
             return;

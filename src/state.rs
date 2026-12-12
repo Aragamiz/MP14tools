@@ -1,7 +1,7 @@
 //! State shared between the UI thread, the touchpad thread and the WMI threads.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -38,6 +38,8 @@ pub struct Shared {
     pub config_notice: Mutex<String>,
     /// Short description of the most recent successful trigger.
     pub last_trigger: Mutex<String>,
+    /// Most recent raw WMI OEM event observed, for live diagnostics in the UI.
+    pub last_oem_event: Mutex<String>,
     /// Pending OSD texts, drained by the tray window.
     pub osd_queue: Mutex<VecDeque<String>>,
     /// Handle of the tray window, used to wake it up. Stored as an integer so
@@ -52,6 +54,9 @@ pub struct Shared {
     pub autostart_toggle_requested: AtomicBool,
     /// Set by the tray menu; the settings window flips `console` and applies it.
     pub console_toggle_requested: AtomicBool,
+    /// How many background processes the efficiency watcher currently holds in
+    /// efficiency mode.
+    pub efficiency_count: AtomicUsize,
     /// Runtime mute - flips from the tray without touching the config file.
     pub paused: AtomicBool,
     /// Text of the configuration file as last applied or written. Lets the
@@ -80,12 +85,14 @@ impl Shared {
             haptics_conflict: AtomicBool::new(false),
             config_notice: Mutex::new(String::new()),
             last_trigger: Mutex::new(String::new()),
+            last_oem_event: Mutex::new(String::new()),
             osd_queue: Mutex::new(VecDeque::new()),
             shell_window: AtomicIsize::new(0),
             show_requested: AtomicBool::new(false),
             exit_requested: AtomicBool::new(false),
             autostart_toggle_requested: AtomicBool::new(false),
             console_toggle_requested: AtomicBool::new(false),
+            efficiency_count: AtomicUsize::new(0),
             paused: AtomicBool::new(false),
             config_text: Mutex::new(String::new()),
             config_generation: AtomicU64::new(0),
@@ -157,6 +164,16 @@ impl Shared {
         self.paused.load(Ordering::SeqCst)
     }
 
+    /// Record how many background processes are currently in efficiency mode.
+    pub fn set_efficiency_count(&self, count: usize) {
+        self.efficiency_count.store(count, Ordering::SeqCst);
+    }
+
+    /// Number of background processes the watcher holds in efficiency mode.
+    pub fn efficiency_count(&self) -> usize {
+        self.efficiency_count.load(Ordering::SeqCst)
+    }
+
     /// Record the outcome of a haptic strength write for the settings window.
     pub fn set_haptics_status(&self, ok: bool, text: String) {
         self.haptics_ready.store(ok, Ordering::SeqCst);
@@ -212,6 +229,19 @@ impl Shared {
 
     pub fn config_notice(&self) -> String {
         self.config_notice
+            .lock()
+            .map(|value| value.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_last_oem_event(&self, text: String) {
+        if let Ok(mut slot) = self.last_oem_event.lock() {
+            *slot = text;
+        }
+    }
+
+    pub fn last_oem_event(&self) -> String {
+        self.last_oem_event
             .lock()
             .map(|value| value.clone())
             .unwrap_or_default()

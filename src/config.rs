@@ -297,6 +297,145 @@ impl DisplayConfig {
     }
 }
 
+/// One power profile: what the display should look like while it is in effect,
+/// plus an optional command to run on entry.
+///
+/// This is the part the battery-driven [`DisplayConfig`] cannot express - it
+/// covers "plugged in", "on battery" and "battery saver is on" separately, and
+/// it can turn HDR *on* again, not only off.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Profile {
+    /// Target refresh rate of the built-in panel, snapped to the rates the
+    /// panel is offered at (60 or 120). `0` leaves the refresh rate alone.
+    pub refresh: u32,
+    /// HDR state to enforce: `Some(true)` turns it on, `Some(false)` turns it
+    /// off, `None` leaves HDR alone in this profile.
+    pub hdr: Option<bool>,
+    /// Also apply the refresh rate to externally connected displays.
+    pub external: bool,
+    /// Optional command run on entering the profile, without a console window.
+    ///
+    /// This is the escape hatch for everything a no-admin tool cannot do
+    /// itself, e.g. switching a Windows power scheme through a pre-created
+    /// scheduled task: `schtasks /run /tn MP14Tools-EcoOn`.
+    pub command: String,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            refresh: INTERNAL_RATES[0],
+            hdr: Some(false),
+            external: false,
+            command: String::new(),
+        }
+    }
+}
+
+impl Profile {
+    pub fn normalize(&mut self) {
+        if self.refresh != 0 {
+            self.refresh = nearest_internal_rate(self.refresh);
+        }
+        self.command = self.command.trim().to_string();
+    }
+}
+
+/// Which switch decides between the three profiles.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileMode {
+    /// Battery saver is the switch: saver on -> `eco`, otherwise `high` while
+    /// plugged in and `medium` on battery (see
+    /// [`ProfilesConfig::high_only_on_ac`]).
+    #[default]
+    BatterySaver,
+    /// The power source is the switch: AC -> `high`, battery -> `eco` while
+    /// battery saver is on, otherwise `medium`.
+    AcDc,
+}
+
+/// Refresh-rate / HDR profiles, and the battery-saver switch that drives them.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct ProfilesConfig {
+    /// Master switch. On by default in this fork - the profile switching is the
+    /// feature it was forked for. Set it to false to keep the display untouched
+    /// and use only the touchpad/hotkey side of the tool.
+    pub enabled: bool,
+    pub mode: ProfileMode,
+    /// Plugged in, battery saver off: 120 Hz and HDR on by default.
+    pub high: Profile,
+    /// On battery, battery saver off: 60 Hz and HDR off by default.
+    pub medium: Profile,
+    /// Battery saver on: 60 Hz, HDR off, and whatever `command` does.
+    pub eco: Profile,
+    /// Only enter `high` while plugged in. Guards against running 120 Hz + HDR
+    /// on battery just because battery saver happens to be off.
+    pub high_only_on_ac: bool,
+    /// How often the power source and the battery-saver flag are polled.
+    /// `GetSystemPowerStatus` reads a handful of bytes, so a short interval is
+    /// cheap; it is not worth registering for power-setting notifications.
+    pub poll_ms: u64,
+}
+
+impl Default for ProfilesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mode: ProfileMode::BatterySaver,
+            high: Profile {
+                refresh: INTERNAL_RATES[1],
+                hdr: Some(true),
+                external: false,
+                command: String::new(),
+            },
+            medium: Profile::default(),
+            eco: Profile::default(),
+            high_only_on_ac: true,
+            poll_ms: 2000,
+        }
+    }
+}
+
+impl ProfilesConfig {
+    pub fn normalize(&mut self) {
+        self.high.normalize();
+        self.medium.normalize();
+        self.eco.normalize();
+        self.poll_ms = self.poll_ms.clamp(500, 60000);
+    }
+
+    /// The profile for the current state, with its name for the log and the UI.
+    ///
+    /// Only ever called with a state the machine actually reported: when the
+    /// power source is unknown the profile thread skips instead of guessing,
+    /// exactly like the original battery policy does.
+    pub fn select(&self, on_ac: bool, saver_on: bool) -> (&Profile, &'static str) {
+        match self.mode {
+            ProfileMode::AcDc => {
+                if on_ac {
+                    (&self.high, "high")
+                } else if saver_on {
+                    (&self.eco, "eco")
+                } else {
+                    (&self.medium, "medium")
+                }
+            }
+            ProfileMode::BatterySaver => {
+                if saver_on {
+                    (&self.eco, "eco")
+                } else if on_ac || !self.high_only_on_ac {
+                    (&self.high, "high")
+                } else {
+                    (&self.medium, "medium")
+                }
+            }
+        }
+    }
+}
+
 /// One OEM/vendor hotkey, identified by a HID report prefix from WMI.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
@@ -339,6 +478,110 @@ pub fn normalize_hex(value: &str) -> String {
         .collect()
 }
 
+/// Taskbar overlay: CPU load, network speed and battery power.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct TaskbarConfig {
+    /// Master switch for the overlay window.
+    pub enabled: bool,
+    pub show_cpu: bool,
+    pub show_network: bool,
+    pub show_power: bool,
+    /// Where the overlay is anchored. The default fits the text into the gap
+    /// between the weather widget and the Start button; the fixed anchors are
+    /// for people who prefer a specific spot.
+    pub position: TaskbarPosition,
+    /// Text size in logical pixels.
+    pub font_size: f32,
+    /// Extra horizontal nudge from the anchor, in logical pixels.
+    pub offset_x: i32,
+    /// Extra vertical nudge from the centred position, in logical pixels.
+    pub offset_y: i32,
+    /// How often the overlay refreshes, in milliseconds.
+    pub update_ms: u32,
+}
+
+/// Anchor point of the taskbar overlay.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskbarPosition {
+    /// Centres the text in the gap between the weather widget and the Start
+    /// button; when the gap is too narrow the line slides right up to (but
+    /// never over) the Start button.
+    #[default]
+    Auto,
+    /// Right-aligned against the system tray. Stable regardless of the task
+    /// list, but a very full taskbar can reach into it.
+    Tray,
+    /// Directly after the weather widget, even if the line then runs into the
+    /// Start button (only fits on machines with a wide gap).
+    Widget,
+}
+
+impl Default for TaskbarConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            show_cpu: true,
+            show_network: true,
+            show_power: true,
+            position: TaskbarPosition::default(),
+            font_size: 12.0,
+            offset_x: 0,
+            offset_y: 0,
+            update_ms: 1000,
+        }
+    }
+}
+
+impl TaskbarConfig {
+    pub fn normalize(&mut self) {
+        self.font_size = self.font_size.clamp(9.0, 20.0);
+        self.offset_x = self.offset_x.clamp(-200, 400);
+        self.offset_y = self.offset_y.clamp(-20, 20);
+        self.update_ms = self.update_ms.clamp(500, 10_000);
+    }
+}
+
+/// Background-process efficiency mode: Windows 11's "Efficiency Mode"
+/// (EcoQoS) applied to whatever is not in the foreground.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct EfficiencyConfig {
+    /// Master switch.
+    pub enabled: bool,
+    /// Only throttle while the machine is on battery.
+    pub only_on_battery: bool,
+    /// Process names that are never touched (case-insensitive, ".exe"
+    /// optional).
+    pub ignore: Vec<String>,
+    /// How often foreground/background state is re-checked.
+    pub interval_ms: u32,
+}
+
+impl Default for EfficiencyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            only_on_battery: false,
+            ignore: Vec::new(),
+            interval_ms: 2000,
+        }
+    }
+}
+
+impl EfficiencyConfig {
+    pub fn normalize(&mut self) {
+        self.interval_ms = self.interval_ms.clamp(1000, 30_000);
+        self.ignore = self
+            .ignore
+            .iter()
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .collect();
+    }
+}
+
 /// On-screen display preferences.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
@@ -373,6 +616,105 @@ impl OsdConfig {
     }
 }
 
+/// The Windows power-scheme settings the settings window's "省电" page applies.
+///
+/// These live in the active power plan and need administrator rights, so the
+/// page only stores the values here and hands them to `mp14-eco-setup.ps1`
+/// (elevated) when the user presses apply.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct EcoSetupConfig {
+    /// Master switch for the Windows power-saving settings card.
+    pub enabled: bool,
+    /// Battery-side maximum processor state, in percent.
+    pub cpu_max_percent: u16,
+    /// Battery-side display brightness index, in percent.
+    pub brightness_percent: u16,
+    /// Seconds of inactivity before the display turns off on battery.
+    pub screen_off_seconds: u32,
+    /// Battery percentage at which Windows turns battery saver on.
+    pub saver_threshold_percent: u16,
+    /// Disable turbo boost while on battery.
+    pub disable_turbo: bool,
+    /// Set PCIe link state power management to maximum savings.
+    pub max_pcie_aspm: bool,
+    /// Set the wireless adapter's power saving mode to maximum.
+    pub wifi_max_saving: bool,
+    /// Battery-side processor energy performance preference: 0 leans towards
+    /// performance, 100 towards power saving.
+    pub epp_percent: u16,
+    /// Park processor cores more aggressively while on battery.
+    pub core_parking: bool,
+    /// Share of cores that may stay unparked while core parking is on.
+    pub core_parking_percent: u16,
+    /// Prefer passive cooling (slow down before spinning the fan) on battery.
+    pub passive_cooling: bool,
+    /// Let the ambient light sensor adjust the display brightness on battery.
+    pub adaptive_brightness: bool,
+    /// Seconds before the display dims on battery; 0 leaves it alone.
+    pub dim_seconds: u32,
+    /// Seconds before the machine sleeps on battery; 0 leaves it alone.
+    pub sleep_seconds: u32,
+    /// Switch the battery power mode to "best power efficiency".
+    pub power_mode_eco: bool,
+    /// Helper script to run; empty means the copy next to the configuration
+    /// file (which is where the installer puts it).
+    pub script: String,
+}
+
+impl Default for EcoSetupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cpu_max_percent: 50,
+            brightness_percent: 40,
+            screen_off_seconds: 60,
+            saver_threshold_percent: 40,
+            disable_turbo: true,
+            max_pcie_aspm: true,
+            wifi_max_saving: true,
+            epp_percent: 80,
+            core_parking: false,
+            core_parking_percent: 25,
+            passive_cooling: false,
+            adaptive_brightness: false,
+            dim_seconds: 30,
+            sleep_seconds: 900,
+            power_mode_eco: true,
+            script: String::new(),
+        }
+    }
+}
+
+impl EcoSetupConfig {
+    pub fn normalize(&mut self) {
+        self.cpu_max_percent = self.cpu_max_percent.clamp(10, 100);
+        self.brightness_percent = self.brightness_percent.clamp(0, 100);
+        self.screen_off_seconds = self.screen_off_seconds.clamp(30, 3600);
+        self.saver_threshold_percent = self.saver_threshold_percent.clamp(0, 100);
+        self.epp_percent = self.epp_percent.clamp(0, 100);
+        self.core_parking_percent = self.core_parking_percent.clamp(0, 100);
+        self.dim_seconds = self.dim_seconds.clamp(0, 600);
+        self.sleep_seconds = self.sleep_seconds.clamp(0, 86400);
+        self.script = self.script.trim().to_string();
+    }
+
+    /// Where the helper script is: the configured path, else the copy that
+    /// lives next to the configuration file.
+    pub fn resolved_script(&self) -> PathBuf {
+        if self.script.is_empty() {
+            data_dir().join("mp14-eco-setup.ps1")
+        } else {
+            PathBuf::from(self.script.clone())
+        }
+    }
+
+    /// Where the helper script's output is captured, for the settings window.
+    pub fn log_path() -> PathBuf {
+        data_dir().join("eco-apply.log")
+    }
+}
+
 /// Root configuration object.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
@@ -383,9 +725,17 @@ pub struct Config {
     pub start_with_windows: bool,
     pub show_tray_icon: bool,
     pub osd: OsdConfig,
+    /// Taskbar overlay next to the weather widget.
+    pub taskbar: TaskbarConfig,
+    /// Efficiency mode for background processes.
+    pub efficiency: EfficiencyConfig,
     pub touchpad: TouchpadConfig,
     pub haptics: HapticsConfig,
     pub display: DisplayConfig,
+    /// Refresh-rate / HDR profiles, driven by the battery-saver switch.
+    pub profiles: ProfilesConfig,
+    /// Power-scheme values the "省电" page applies through the helper script.
+    pub eco_setup: EcoSetupConfig,
     pub oem_keys: Vec<OemKey>,
 }
 
@@ -397,9 +747,13 @@ impl Default for Config {
             start_with_windows: false,
             show_tray_icon: true,
             osd: OsdConfig::default(),
+            taskbar: TaskbarConfig::default(),
+            efficiency: EfficiencyConfig::default(),
             touchpad: TouchpadConfig::default(),
             haptics: HapticsConfig::default(),
             display: DisplayConfig::default(),
+            profiles: ProfilesConfig::default(),
+            eco_setup: EcoSetupConfig::default(),
             oem_keys: default_oem_keys(),
         }
     }
@@ -412,9 +766,18 @@ impl Config {
     /// so a hand-edited file can never push a threshold out of bounds.
     pub fn normalize(&mut self) {
         self.osd.normalize();
+        self.taskbar.normalize();
+        self.efficiency.normalize();
         self.touchpad.normalize();
         self.haptics.normalize();
         self.display.normalize();
+        self.profiles.normalize();
+        self.eco_setup.normalize();
+        for key in &mut self.oem_keys {
+            if let Some(short) = legacy_overlong_oem_prefix(&key.report_hex) {
+                key.report_hex = short.to_string();
+            }
+        }
     }
 }
 
@@ -464,20 +827,43 @@ fn default_oem_keys() -> Vec<OemKey> {
         }
     }
 
-    const FULL: &str = "-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00";
-
     vec![
-        key("PC Manager", &format!("01-25-01{FULL}")),
-        key("XiaoAi", &format!("01-23-01{FULL}")),
-        key("Settings", &format!("01-1B{FULL}")),
-        key("Projection", &format!("01-01{FULL}")),
+        key("PC Manager", "01-25-01"),
+        key("XiaoAi", "01-23-01"),
+        key("Settings", "01-1B"),
+        key("Projection", "01-01"),
         key("Performance mode (Fn+K)", "01-28-01"),
         key("Fn Lock", "01-07"),
         key("Caps Lock", "01-09"),
-        key("Microphone mute (on)", &format!("01-21-00{FULL}")),
-        key("Microphone unmute", &format!("01-21-01{FULL}")),
+        key("Microphone mute (on)", "01-21-00"),
+        key("Microphone unmute", "01-21-01"),
         key("Keyboard backlight", "01-05"),
     ]
+}
+
+/// Earlier releases padded some default OEM prefixes with 31 `00` bytes (33-34
+/// bytes total), which fails to prefix-match 32-byte hardware HID reports.
+fn legacy_overlong_oem_prefix(report_hex: &str) -> Option<&'static str> {
+    const LEGACY_31_ZEROS: &str =
+        "00000000000000000000000000000000000000000000000000000000000000";
+    let norm = normalize_hex(report_hex);
+    for short in ["012501", "012301", "011B", "0101", "012100", "012101"] {
+        if norm.len() == short.len() + LEGACY_31_ZEROS.len()
+            && norm.starts_with(short)
+            && norm[short.len()..] == *LEGACY_31_ZEROS
+        {
+            return Some(match short {
+                "012501" => "01-25-01",
+                "012301" => "01-23-01",
+                "011B" => "01-1B",
+                "0101" => "01-01",
+                "012100" => "01-21-00",
+                "012101" => "01-21-01",
+                _ => unreachable!(),
+            });
+        }
+    }
+    None
 }
 
 /// `%LOCALAPPDATA%\MP14Tools`
@@ -542,8 +928,223 @@ pub fn load() -> Config {
 
 /// Write the configuration, creating the data directory when needed.
 pub fn save(config: &Config) -> io::Result<()> {
-    fs::create_dir_all(data_dir())?;
     let text = serde_json::to_string_pretty(config)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    fs::write(config_path(), text)
+    write_text(&config_path(), &text)
+}
+
+/// Replace `path` with `text` in one step.
+///
+/// The text lands in a sibling temporary file first and is then moved over the
+/// destination, so a concurrent reader (the config watcher, the settings
+/// window) never observes a half-written document, and a crash mid-write
+/// cannot truncate the previous file.
+pub fn write_text(path: &std::path::Path, text: &str) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let temporary = path.with_extension("json.tmp");
+    fs::write(&temporary, text)?;
+    fs::rename(&temporary, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn normalized(json: &str) -> Config {
+        let mut config: Config = serde_json::from_str(json).expect("valid configuration");
+        config.normalize();
+        config
+    }
+
+    #[test]
+    fn empty_and_partial_files_fall_back_to_defaults() {
+        let empty = normalized("{}");
+        let defaults = Config::default();
+        assert_eq!(empty.profiles, defaults.profiles);
+        assert_eq!(empty.taskbar, defaults.taskbar);
+        assert_eq!(empty.efficiency, defaults.efficiency);
+        assert_eq!(empty.oem_keys.len(), defaults.oem_keys.len());
+
+        // An older file that only knows a few fields keeps them and gains the rest.
+        let partial = normalized(r#"{ "touchpad": { "deep_press_threshold": 300 } }"#);
+        assert_eq!(partial.touchpad.deep_press_threshold, 300);
+        assert_eq!(partial.touchpad.light_press_threshold, FACTORY_LIGHT_PRESS_THRESHOLD);
+        assert!(partial.profiles.enabled);
+    }
+
+    #[test]
+    fn defaults_survive_a_save_and_load_round_trip() {
+        let text = serde_json::to_string_pretty(&Config::default()).unwrap();
+        let loaded = normalized(&text);
+        let defaults = Config::default();
+        assert_eq!(loaded.profiles, defaults.profiles);
+        assert_eq!(loaded.eco_setup, defaults.eco_setup);
+        assert_eq!(loaded.haptics, defaults.haptics);
+        assert_eq!(loaded.display, defaults.display);
+    }
+
+    #[test]
+    fn touchpad_thresholds_are_clamped_and_ordered() {
+        let mut touchpad = TouchpadConfig {
+            light_press_threshold: 0,
+            deep_press_threshold: 5000,
+            ..TouchpadConfig::default()
+        };
+        touchpad.normalize();
+        assert_eq!(touchpad.light_press_threshold, MIN_LIGHT_PRESS_THRESHOLD);
+        assert_eq!(touchpad.deep_press_threshold, MAX_DEEP_PRESS_THRESHOLD);
+
+        // The deep press always ends up strictly above the light one.
+        let mut touchpad = TouchpadConfig {
+            light_press_threshold: 400,
+            deep_press_threshold: 200,
+            ..TouchpadConfig::default()
+        };
+        touchpad.normalize();
+        assert_eq!(touchpad.deep_press_threshold, 401);
+
+        let mut touchpad = TouchpadConfig {
+            factory_values: true,
+            light_press_threshold: 7,
+            deep_press_threshold: 8,
+            ..TouchpadConfig::default()
+        };
+        touchpad.normalize();
+        assert_eq!(touchpad.light_press_threshold, FACTORY_LIGHT_PRESS_THRESHOLD);
+        assert_eq!(touchpad.deep_press_threshold, FACTORY_DEEP_PRESS_THRESHOLD);
+    }
+
+    #[test]
+    fn haptic_strengths_snap_to_the_firmware_grid() {
+        assert_eq!(snap_strength(0), 0);
+        assert_eq!(snap_strength(3), 0);
+        assert_eq!(snap_strength(4), 8);
+        assert_eq!(snap_strength(83), 80);
+        assert_eq!(snap_strength(500), MAX_HAPTIC_STRENGTH);
+
+        let mut haptics = HapticsConfig {
+            factory_values: false,
+            normal_strength: 100,
+            deep_press_strength: 20,
+            device_marker: "  ".to_string(),
+            ..HapticsConfig::default()
+        };
+        haptics.normalize();
+        assert_eq!(haptics.normal_strength, 104);
+        assert_eq!(haptics.deep_press_strength, 104);
+        assert_eq!(haptics.device_marker, HapticsConfig::default().device_marker);
+    }
+
+    #[test]
+    fn refresh_rates_snap_to_the_panel_modes() {
+        assert_eq!(nearest_internal_rate(48), 60);
+        assert_eq!(nearest_internal_rate(90), 60);
+        assert_eq!(nearest_internal_rate(91), 120);
+        assert_eq!(nearest_internal_rate(165), 120);
+
+        let mut profile = Profile {
+            refresh: 0,
+            command: "  schtasks /run /tn MP14Tools-EcoOn  ".to_string(),
+            ..Profile::default()
+        };
+        profile.normalize();
+        // 0 means "leave the refresh rate alone" and must not be snapped to 60.
+        assert_eq!(profile.refresh, 0);
+        assert_eq!(profile.command, "schtasks /run /tn MP14Tools-EcoOn");
+    }
+
+    #[test]
+    fn battery_saver_mode_selects_profiles() {
+        let profiles = ProfilesConfig::default();
+        assert_eq!(profiles.select(true, false).1, "high");
+        assert_eq!(profiles.select(false, false).1, "medium");
+        assert_eq!(profiles.select(true, true).1, "eco");
+        assert_eq!(profiles.select(false, true).1, "eco");
+
+        let profiles = ProfilesConfig {
+            high_only_on_ac: false,
+            ..ProfilesConfig::default()
+        };
+        assert_eq!(profiles.select(false, false).1, "high");
+    }
+
+    #[test]
+    fn ac_dc_mode_selects_profiles() {
+        let profiles = ProfilesConfig {
+            mode: ProfileMode::AcDc,
+            ..ProfilesConfig::default()
+        };
+        // On AC the saver flag does not matter.
+        assert_eq!(profiles.select(true, true).1, "high");
+        assert_eq!(profiles.select(false, false).1, "medium");
+        assert_eq!(profiles.select(false, true).1, "eco");
+    }
+
+    #[test]
+    fn hand_edited_values_are_clamped() {
+        let config = normalized(
+            r#"{
+                "osd": { "duration_ms": 0 },
+                "taskbar": { "font_size": 99, "offset_y": -500, "update_ms": 1 },
+                "efficiency": { "interval_ms": 10, "ignore": [" chrome.exe ", "", "  "] },
+                "profiles": { "poll_ms": 1 },
+                "eco_setup": { "cpu_max_percent": 1, "screen_off_seconds": 5, "script": "  " },
+                "display": { "internal_refresh_rate": 144 }
+            }"#,
+        );
+        assert_eq!(config.osd.duration_ms, OSD_HOLD_RANGE.0);
+        assert_eq!(config.taskbar.font_size, 20.0);
+        assert_eq!(config.taskbar.offset_y, -20);
+        assert_eq!(config.taskbar.update_ms, 500);
+        assert_eq!(config.efficiency.interval_ms, 1000);
+        assert_eq!(config.efficiency.ignore, vec!["chrome.exe".to_string()]);
+        assert_eq!(config.profiles.poll_ms, 500);
+        assert_eq!(config.eco_setup.cpu_max_percent, 10);
+        assert_eq!(config.eco_setup.screen_off_seconds, 30);
+        assert!(config.eco_setup.script.is_empty());
+        assert_eq!(config.display.internal_refresh_rate, 120);
+    }
+
+    #[test]
+    fn enum_values_use_their_documented_spelling() {
+        let config = normalized(
+            r#"{
+                "display": { "battery_action": "force", "external_refresh_rate": "highest" },
+                "profiles": { "mode": "ac_dc" },
+                "taskbar": { "position": "tray" }
+            }"#,
+        );
+        assert_eq!(config.display.battery_action, BatteryAction::Force);
+        assert_eq!(config.display.external_refresh_rate, ExternalRate::Highest);
+        assert_eq!(config.profiles.mode, ProfileMode::AcDc);
+        assert_eq!(config.taskbar.position, TaskbarPosition::Tray);
+    }
+
+    #[test]
+    fn oem_prefixes_ignore_case_and_separators() {
+        assert_eq!(normalize_hex("01-28-0a"), "01280A");
+        assert_eq!(normalize_hex(" 01 28 0A "), "01280A");
+        let key = OemKey {
+            report_hex: "01-2b".to_string(),
+            ..OemKey::default()
+        };
+        assert_eq!(key.normalized_prefix(), "012B");
+    }
+
+    #[test]
+    fn legacy_overlong_oem_prefixes_are_trimmed_on_normalize() {
+        let config = normalized(
+            r#"{
+                "oem_keys": [
+                    { "name": "XiaoAi", "report_hex": "01-23-01-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00" },
+                    { "name": "Settings", "report_hex": "01-1B-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00" }
+                ]
+            }"#,
+        );
+        assert_eq!(config.oem_keys[0].report_hex, "01-23-01");
+        assert_eq!(config.oem_keys[1].report_hex, "01-1B");
+        assert!(config.eco_setup.enabled);
+    }
 }

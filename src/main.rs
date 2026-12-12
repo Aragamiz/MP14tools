@@ -1,5 +1,6 @@
-//! MP14Tools - a small, single-process remapper for the touchpad's deep press
-//! and for vendor (OEM) hotkeys.
+//! MP14Tools - a small, single-process tray tool: remaps the touchpad's deep
+//! press and vendor (OEM) hotkeys, and drives the power-saving features
+//! (display profiles, background efficiency mode, taskbar readout).
 //!
 //! Layout: one UI thread (eframe), one shell thread (tray icon + OSD), one raw
 //! input thread (touchpad) and one mostly-blocked thread per WMI event class.
@@ -9,10 +10,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod autostart;
+mod battery;
 mod catalog;
 mod config;
 mod console;
 mod display;
+mod eco_check;
+mod efficiency;
 mod haptics;
 mod icon;
 mod input;
@@ -21,7 +25,9 @@ mod notice;
 mod oemkeys;
 mod osd;
 mod power;
+mod profiles;
 mod state;
+mod taskbar;
 mod touchpad;
 mod tray;
 mod ui;
@@ -70,6 +76,9 @@ fn main() {
     autostart::remove_legacy_entry();
 
     let config = config::load();
+    // Reinstalls and dev-build-to-release switches leave the stored path
+    // pointing at the old copy; make it point at this executable again.
+    autostart::sync(config.start_with_windows);
     // Materialise the file on first run so it can be hand-edited, and so the
     // settings window always has something on disk to compare against.
     if !config::config_path().exists() {
@@ -94,6 +103,13 @@ fn main() {
     tray::spawn(shared.clone());
     haptics::spawn(shared.clone());
     power::spawn(shared.clone());
+    // The battery-saver driven display profiles are their own subsystem; the
+    // original battery policy above stays off unless `display.enabled` is set.
+    profiles::spawn(shared.clone());
+    // Taskbar overlay: CPU / network / battery, next to the weather widget.
+    taskbar::spawn(shared.clone());
+    // Efficiency mode for background processes (no admin rights involved).
+    efficiency::spawn(shared.clone());
     start_config_watcher(shared.clone());
 
     log::line("opening settings window");
@@ -101,7 +117,12 @@ fn main() {
         log::line(&format!("settings window ended with an error: {error}"));
     }
 
-    log::line("mp14tools exiting");
+    // Nothing stays throttled behind our back: give every process we put into
+    // efficiency mode its normal scheduling back before leaving.
+    let restored = efficiency::clear_throttled();
+    log::line(&format!(
+        "mp14tools exiting (restored {restored} throttled process(es))"
+    ));
 }
 
 /// Apply the log-related configuration: the console window and the directory the
