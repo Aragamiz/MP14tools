@@ -58,7 +58,10 @@ pub struct SettingsApp {
     selected_oem_index: usize,
     uwp_apps: Option<Vec<(String, String)>>,
     uwp_filter: String,
-    running_procs: Vec<String>,
+    running_apps: Vec<crate::efficiency::RunningApp>,
+    app_search: String,
+    apps_windowed_only: bool,
+    apps_rx: Option<std::sync::mpsc::Receiver<Vec<crate::efficiency::RunningApp>>>,
 }
 
 impl SettingsApp {
@@ -95,7 +98,10 @@ impl SettingsApp {
             selected_oem_index: 0,
             uwp_apps: None,
             uwp_filter: String::new(),
-            running_procs: Vec::new(),
+            running_apps: Vec::new(),
+            app_search: String::new(),
+            apps_windowed_only: true,
+            apps_rx: None,
         }
     }
 
@@ -1008,6 +1014,64 @@ impl SettingsApp {
                 changed |= ui
                     .checkbox(&mut efficiency.only_on_battery, "只在电池供电时启用")
                     .changed();
+                changed |= ui
+                    .checkbox(
+                        &mut efficiency.prefer_lpe_for_background,
+                        "强制后台进程优先使用 LPE 核（切回前台自动恢复）",
+                    )
+                    .on_hover_text(
+                        "在 EcoQoS 基础上叠加 CpuSets 软优先，把后台窗口程序集中到 LPE 核；已有自定义核心规则的进程按规则优先",
+                    )
+                    .changed();
+                if efficiency.prefer_lpe_for_background {
+                    ui.indent("lpe-trigger-cond", |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("生效条件");
+                            let cond_label = match efficiency.lpe_trigger_mode {
+                                config::LpeTriggerMode::Always => "始终开启",
+                                config::LpeTriggerMode::OnBattery => "仅电池供电时",
+                                config::LpeTriggerMode::BatterySaver => "仅节电模式开启时",
+                                config::LpeTriggerMode::BatteryBelow => "仅电池电量低于阈值时",
+                            };
+                            egui::ComboBox::from_id_salt("lpe-trigger-mode")
+                                .selected_text(cond_label)
+                                .width(175.0)
+                                .show_ui(ui, |ui| {
+                                    for (val, text) in [
+                                        (config::LpeTriggerMode::Always, "始终开启"),
+                                        (config::LpeTriggerMode::OnBattery, "仅电池供电时"),
+                                        (config::LpeTriggerMode::BatterySaver, "仅节电模式开启时"),
+                                        (
+                                            config::LpeTriggerMode::BatteryBelow,
+                                            "仅电池电量低于阈值时",
+                                        ),
+                                    ] {
+                                        if ui
+                                            .selectable_value(
+                                                &mut efficiency.lpe_trigger_mode,
+                                                val,
+                                                text,
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    }
+                                });
+
+                            if efficiency.lpe_trigger_mode == config::LpeTriggerMode::BatteryBelow {
+                                let mut pct = efficiency.lpe_battery_threshold as i32;
+                                if ui
+                                    .add(egui::Slider::new(&mut pct, 5..=100).suffix(" %"))
+                                    .changed()
+                                {
+                                    efficiency.lpe_battery_threshold = pct.clamp(5, 100) as u8;
+                                    changed = true;
+                                }
+                            }
+                        });
+                    });
+                }
                 ui.add_space(8.0);
 
                 ui.label(
@@ -1135,32 +1199,104 @@ impl SettingsApp {
                     changed = true;
                 }
 
+                // Poll background app sampler result if ready.
+                if let Some(rx) = &self.apps_rx {
+                    if let Ok(apps) = rx.try_recv() {
+                        self.running_apps = apps;
+                        self.apps_rx = None;
+                    }
+                }
+
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("+ 添加空白规则").clicked() {
                         efficiency.core_rules.push(config::CoreRule::default());
                         changed = true;
                     }
-                    if ui.button("刷新运行中进程列表").clicked() {
-                        self.running_procs = crate::efficiency::list_user_processes();
+                    let loading = self.apps_rx.is_some();
+                    if ui
+                        .add_enabled(
+                            !loading,
+                            egui::Button::new(if loading {
+                                "采样 CPU 中..."
+                            } else {
+                                "按应用添加（按 CPU 使用率排序）"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        self.apps_rx = Some(rx);
+                        let shared_wake = self.shared.clone();
+                        std::thread::spawn(move || {
+                            let apps = crate::efficiency::sample_running_apps();
+                            let _ = tx.send(apps);
+                            shared_wake.wake_ui();
+                        });
                     }
-                    if !self.running_procs.is_empty() {
-                        egui::ComboBox::from_id_salt("pick-running-proc")
-                            .selected_text("从运行中进程快速添加...")
-                            .width(190.0)
-                            .show_ui(ui, |ui| {
-                                for name in &self.running_procs {
-                                    if ui.selectable_label(false, name).clicked() {
+                });
+
+                if !self.running_apps.is_empty() {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("搜索应用");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.app_search)
+                                .desired_width(180.0)
+                                .hint_text("输入应用名或 .exe..."),
+                        );
+                        ui.checkbox(&mut self.apps_windowed_only, "仅显示有窗口的应用");
+                    });
+                    ui.add_space(4.0);
+
+                    let filter = self.app_search.trim().to_lowercase();
+                    egui::ScrollArea::vertical()
+                        .id_salt("running-apps-picker")
+                        .max_height(170.0)
+                        .show(ui, |ui| {
+                            let mut shown = 0usize;
+                            for app in &self.running_apps {
+                                if self.apps_windowed_only && !app.has_window {
+                                    continue;
+                                }
+                                if !filter.is_empty() {
+                                    let exe_hit = app.exe_name.to_lowercase().contains(&filter);
+                                    let title_hit = app
+                                        .window_title
+                                        .as_deref()
+                                        .map(|t| t.to_lowercase().contains(&filter))
+                                        .unwrap_or(false);
+                                    if !exe_hit && !title_hit {
+                                        continue;
+                                    }
+                                }
+                                shown += 1;
+                                ui.horizontal(|ui| {
+                                    let label = match &app.window_title {
+                                        Some(title) => format!(
+                                            "{title}  ({})   ·   CPU {:.1}%   ·   {} 进程",
+                                            app.exe_name, app.cpu_percent, app.proc_count
+                                        ),
+                                        None => format!(
+                                            "{}   ·   CPU {:.1}%   ·   {} 进程",
+                                            app.exe_name, app.cpu_percent, app.proc_count
+                                        ),
+                                    };
+                                    if ui.small_button("+ 添加").clicked() {
                                         efficiency.core_rules.push(config::CoreRule {
-                                            process: name.clone(),
+                                            process: app.exe_name.clone(),
                                             ..config::CoreRule::default()
                                         });
                                         changed = true;
                                     }
-                                }
-                            });
-                    }
-                });
+                                    ui.label(egui::RichText::new(label).size(12.0));
+                                });
+                            }
+                            if shown == 0 {
+                                hint(ui, "没有匹配的应用（可取消勾选「仅显示有窗口的应用」或调整关键词）。");
+                            }
+                        });
+                }
             }
         });
 

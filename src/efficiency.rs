@@ -8,21 +8,21 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use windows::core::{BOOL, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SET_LIMITED_INFORMATION,
     ProcessPowerThrottling, QueryFullProcessImageNameW, SetProcessInformation,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
+    EnumWindows, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
 };
 
-use crate::config::{CoreBindMode, CoreGroup, CoreRule};
+use crate::config::{CoreBindMode, CoreGroup, CoreRule, LpeTriggerMode};
 use crate::state::Shared;
 
 #[link(name = "kernel32")]
@@ -303,6 +303,13 @@ fn core_bound() -> &'static Mutex<HashMap<u32, (CoreGroup, CoreBindMode)>> {
     BOUND.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Background windowed pids currently given LPE-core CpuSets preference by
+/// `prefer_lpe_for_background`.
+fn lpe_bg_bound() -> &'static Mutex<HashSet<u32>> {
+    static BG: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
+    BG.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
 /// Start the watcher thread.
 pub fn spawn(shared: Arc<Shared>) {
     let spawned = std::thread::Builder::new()
@@ -317,16 +324,29 @@ pub fn spawn(shared: Arc<Shared>) {
 fn run(shared: Arc<Shared>) {
     let mut active = false;
     loop {
-        let (enabled, only_battery, interval_ms, ignore, core_rules) = match shared.config.read() {
-            Ok(config) => (
-                config.efficiency.enabled,
-                config.efficiency.only_on_battery,
-                config.efficiency.interval_ms,
-                config.efficiency.ignore.clone(),
-                config.efficiency.core_rules.clone(),
-            ),
-            Err(_) => (false, false, 2000, Vec::new(), Vec::new()),
-        };
+        let (enabled, only_battery, prefer_lpe_bg, lpe_mode, lpe_threshold, interval_ms, ignore, core_rules) =
+            match shared.config.read() {
+                Ok(config) => (
+                    config.efficiency.enabled,
+                    config.efficiency.only_on_battery,
+                    config.efficiency.prefer_lpe_for_background,
+                    config.efficiency.lpe_trigger_mode,
+                    config.efficiency.lpe_battery_threshold,
+                    config.efficiency.interval_ms,
+                    config.efficiency.ignore.clone(),
+                    config.efficiency.core_rules.clone(),
+                ),
+                Err(_) => (
+                    false,
+                    false,
+                    false,
+                    LpeTriggerMode::Always,
+                    50,
+                    2000,
+                    Vec::new(),
+                    Vec::new(),
+                ),
+            };
 
         std::thread::sleep(Duration::from_millis(interval_ms as u64));
 
@@ -344,11 +364,26 @@ fn run(shared: Arc<Shared>) {
             continue;
         }
 
-        let (core_count, p_core_pids) = sweep_core_rules(&core_rules);
+        let lpe_active = prefer_lpe_bg
+            && match lpe_mode {
+                LpeTriggerMode::Always => true,
+                LpeTriggerMode::OnBattery => on_battery,
+                LpeTriggerMode::BatterySaver => {
+                    crate::display::battery_saver_on().unwrap_or(false)
+                }
+                LpeTriggerMode::BatteryBelow => {
+                    on_battery
+                        && crate::display::battery_percent()
+                            .map(|p| p <= lpe_threshold)
+                            .unwrap_or(false)
+                }
+            };
+
+        let (core_count, p_core_pids, all_rule_pids) = sweep_core_rules(&core_rules);
         shared.set_core_rule_count(core_count);
 
         let ignore: HashSet<String> = ignore.iter().map(|name| key_of(name)).collect();
-        let count = sweep_eco_qos(&ignore, &p_core_pids);
+        let count = sweep_eco_qos(&ignore, &p_core_pids, &all_rule_pids, lpe_active);
         shared.set_efficiency_count(count);
 
         if !active {
@@ -408,23 +443,161 @@ fn snapshot_processes() -> Vec<ProcEntry> {
     list
 }
 
-/// Deduplicated sorted list of currently running non-system executable names
-/// for the UI rule picker.
-pub fn list_user_processes() -> Vec<String> {
-    let mut names: Vec<String> = snapshot_processes()
-        .into_iter()
-        .filter(|p| !SYSTEM_PROCESSES.contains(&p.key.as_str()))
-        .map(|p| p.display_name)
+/// Grouped view of a running application for the UI picker, sorted by CPU usage.
+#[derive(Clone, Debug)]
+pub struct RunningApp {
+    /// Executable name (e.g. `chrome.exe`).
+    pub exe_name: String,
+    /// Friendly window title if the app owns a visible top-level window.
+    pub window_title: Option<String>,
+    /// Number of running processes belonging to this executable.
+    pub proc_count: usize,
+    /// Combined CPU usage percentage across all processes of this executable.
+    pub cpu_percent: f32,
+    /// True when at least one process of this app owns a visible window.
+    pub has_window: bool,
+}
+
+/// Sample running non-system applications grouped by executable name, measuring
+/// CPU usage over a short 250 ms interval and sorting descending by CPU %.
+pub fn sample_running_apps() -> Vec<RunningApp> {
+    let procs = snapshot_processes();
+    let window_titles = visible_window_titles();
+
+    let mut t1: HashMap<u32, u64> = HashMap::with_capacity(procs.len());
+    for p in &procs {
+        if SYSTEM_PROCESSES.contains(&p.key.as_str()) {
+            continue;
+        }
+        if let Some(cpu) = process_cpu_time_100ns(p.pid) {
+            t1.insert(p.pid, cpu);
+        }
+    }
+
+    let start = std::time::Instant::now();
+    std::thread::sleep(Duration::from_millis(250));
+    let elapsed_100ns = (start.elapsed().as_nanos() / 100).max(1) as f64;
+    let logical_cpus = CpuTopology::detect().all_mask.count_ones().max(1) as f64;
+
+    struct GroupAcc {
+        exe_name: String,
+        window_title: Option<String>,
+        proc_count: usize,
+        cpu_delta_100ns: u64,
+        has_window: bool,
+    }
+
+    let mut groups: HashMap<String, GroupAcc> = HashMap::new();
+    for p in &procs {
+        if SYSTEM_PROCESSES.contains(&p.key.as_str()) {
+            continue;
+        }
+        let delta = match (t1.get(&p.pid), process_cpu_time_100ns(p.pid)) {
+            (Some(&a), Some(b)) => b.saturating_sub(a),
+            _ => 0,
+        };
+        let win_title = window_titles.get(&p.pid).cloned();
+        let entry = groups.entry(p.key.clone()).or_insert_with(|| GroupAcc {
+            exe_name: p.display_name.clone(),
+            window_title: None,
+            proc_count: 0,
+            cpu_delta_100ns: 0,
+            has_window: false,
+        });
+        entry.proc_count += 1;
+        entry.cpu_delta_100ns = entry.cpu_delta_100ns.saturating_add(delta);
+        if let Some(title) = win_title {
+            entry.has_window = true;
+            if entry.window_title.is_none() {
+                entry.window_title = Some(title);
+            }
+        }
+    }
+
+    let mut apps: Vec<RunningApp> = groups
+        .into_values()
+        .map(|g| {
+            let pct = ((g.cpu_delta_100ns as f64) / (elapsed_100ns * logical_cpus) * 100.0)
+                .clamp(0.0, 100.0) as f32;
+            RunningApp {
+                exe_name: g.exe_name,
+                window_title: g.window_title,
+                proc_count: g.proc_count,
+                cpu_percent: pct,
+                has_window: g.has_window,
+            }
+        })
         .collect();
-    names.sort_by_key(|n| n.to_ascii_lowercase());
-    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-    names
+
+    apps.sort_by(|a, b| {
+        b.cpu_percent
+            .partial_cmp(&a.cpu_percent)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.has_window.cmp(&a.has_window))
+            .then_with(|| b.proc_count.cmp(&a.proc_count))
+            .then_with(|| {
+                a.exe_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.exe_name.to_ascii_lowercase())
+            })
+    });
+    apps
+}
+
+fn process_cpu_time_100ns(pid: u32) -> Option<u64> {
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).is_ok();
+        let _ = CloseHandle(handle);
+        if !ok {
+            return None;
+        }
+        let k = ((kernel.dwHighDateTime as u64) << 32) | (kernel.dwLowDateTime as u64);
+        let u = ((user.dwHighDateTime as u64) << 32) | (user.dwLowDateTime as u64);
+        Some(k.saturating_add(u))
+    }
+}
+
+fn visible_window_titles() -> HashMap<u32, String> {
+    let mut map: HashMap<u32, String> = HashMap::new();
+    unsafe {
+        let _ = EnumWindows(
+            Some(collect_window_title),
+            LPARAM((&mut map as *mut HashMap<u32, String>) as isize),
+        );
+    }
+    map
+}
+
+unsafe extern "system" fn collect_window_title(window: HWND, lparam: LPARAM) -> BOOL {
+    let map = unsafe { &mut *(lparam.0 as *mut HashMap<u32, String>) };
+    if unsafe { IsWindowVisible(window).as_bool() } {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+        if pid != 0 && !map.contains_key(&pid) {
+            let mut buf = [0u16; 128];
+            let len = unsafe { GetWindowTextW(window, &mut buf) };
+            if len > 0 {
+                let raw = String::from_utf16_lossy(&buf[..len as usize]);
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    let short: String = trimmed.chars().take(28).collect();
+                    map.insert(pid, short);
+                }
+            }
+        }
+    }
+    BOOL(1)
 }
 
 /// Apply all enabled P/E/LPE core rules (with recursive child-process discovery)
 /// and restore any process that no longer matches.
-/// Returns `(managed_count, p_core_pids_to_exempt_from_eco_qos)`.
-fn sweep_core_rules(rules: &[CoreRule]) -> (usize, HashSet<u32>) {
+/// Returns `(managed_count, p_core_pids_to_exempt_from_eco_qos, all_rule_pids)`.
+fn sweep_core_rules(rules: &[CoreRule]) -> (usize, HashSet<u32>, HashSet<u32>) {
     let active_rules: Vec<&CoreRule> = rules
         .iter()
         .filter(|r| r.enabled && !r.process.trim().is_empty())
@@ -432,7 +605,7 @@ fn sweep_core_rules(rules: &[CoreRule]) -> (usize, HashSet<u32>) {
 
     if active_rules.is_empty() {
         clear_core_bound();
-        return (0, HashSet::new());
+        return (0, HashSet::new(), HashSet::new());
     }
 
     let topo = CpuTopology::detect();
@@ -512,11 +685,12 @@ fn sweep_core_rules(rules: &[CoreRule]) -> (usize, HashSet<u32>) {
             }
         }
 
+        let all_rule_pids: HashSet<u32> = next_bound.keys().copied().collect();
         let count = next_bound.len();
         *guard = next_bound;
-        (count, p_exempt)
+        (count, p_exempt, all_rule_pids)
     } else {
-        (0, p_exempt)
+        (0, p_exempt, HashSet::new())
     }
 }
 
@@ -584,12 +758,25 @@ fn clear_core_bound() -> usize {
             restored += 1;
         }
     }
+    if let Ok(mut bg) = lpe_bg_bound().lock() {
+        for pid in bg.drain() {
+            restore_core_binding(pid, CoreBindMode::Prefer, all_mask);
+            restored += 1;
+        }
+    }
     restored
 }
 
 /// One EcoQoS pass: throttle background windowed processes, skipping foreground,
 /// ignored processes, system processes, and P-core-assigned processes.
-fn sweep_eco_qos(ignore: &HashSet<String>, p_exempt: &HashSet<u32>) -> usize {
+/// When `prefer_lpe_bg` is enabled, also applies LPE-core `CpuSets` preference
+/// to throttled background processes that do not have an explicit `CoreRule`.
+fn sweep_eco_qos(
+    ignore: &HashSet<String>,
+    p_exempt: &HashSet<u32>,
+    all_rule_pids: &HashSet<u32>,
+    prefer_lpe_bg: bool,
+) -> usize {
     let foreground = foreground_pid();
     let mut wanted: Vec<u32> = Vec::new();
 
@@ -612,6 +799,30 @@ fn sweep_eco_qos(ignore: &HashSet<String>, p_exempt: &HashSet<u32>) -> usize {
         if set_throttle(*pid, true) {
             applied.push(*pid);
         }
+    }
+
+    // Apply or restore LPE-core preference for background windowed processes.
+    let topo = CpuTopology::detect();
+    if let Ok(mut bg) = lpe_bg_bound().lock() {
+        let mut next_bg = HashSet::new();
+        if prefer_lpe_bg && !topo.lpe_ids.is_empty() {
+            for &pid in &applied {
+                if all_rule_pids.contains(&pid) {
+                    continue;
+                }
+                if bg.contains(&pid)
+                    || apply_core_binding(pid, CoreGroup::Lpe, CoreBindMode::Prefer, topo)
+                {
+                    next_bg.insert(pid);
+                }
+            }
+        }
+        for &pid in bg.iter() {
+            if !next_bg.contains(&pid) && !all_rule_pids.contains(&pid) {
+                restore_core_binding(pid, CoreBindMode::Prefer, topo.all_mask);
+            }
+        }
+        *bg = next_bg;
     }
 
     if let Ok(mut throttled) = THROTTLED.lock() {

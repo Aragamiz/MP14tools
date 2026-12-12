@@ -247,6 +247,13 @@ pub fn battery_saver_on() -> Option<bool> {
     Some(status.SystemStatusFlag & 0x1 != 0)
 }
 
+/// Battery charge percentage (`0..=100`), or `None` when unknown / no battery.
+pub fn battery_percent() -> Option<u8> {
+    let mut status: SYSTEM_POWER_STATUS = unsafe { zeroed() };
+    unsafe { GetSystemPowerStatus(&mut status) }.ok()?;
+    (status.BatteryLifePercent <= 100).then_some(status.BatteryLifePercent)
+}
+
 fn current_mode(adapter: &str) -> Option<(u32, u32, u32)> {
     mode_at(adapter, ENUM_CURRENT_SETTINGS)
 }

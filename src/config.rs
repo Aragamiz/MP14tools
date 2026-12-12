@@ -546,6 +546,21 @@ impl Default for CoreRule {
     }
 }
 
+/// Condition under which background processes are forced to prefer LPE cores.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LpeTriggerMode {
+    /// Always active whenever efficiency mode is running.
+    #[default]
+    Always,
+    /// Only when running on battery power.
+    OnBattery,
+    /// Only when Windows Battery Saver is turned on.
+    BatterySaver,
+    /// Only when on battery and battery charge is at or below `lpe_battery_threshold`%.
+    BatteryBelow,
+}
+
 /// Background-process efficiency mode: Windows 11's "Efficiency Mode"
 /// (EcoQoS) applied to whatever is not in the foreground, plus optional
 /// per-process P/E/LPE core scheduling rules.
@@ -556,6 +571,13 @@ pub struct EfficiencyConfig {
     pub enabled: bool,
     /// Only throttle while the machine is on battery.
     pub only_on_battery: bool,
+    /// Also set `SetProcessDefaultCpuSets` to LPE cores for every background
+    /// windowed process throttled by EcoQoS (restored when returning to foreground).
+    pub prefer_lpe_for_background: bool,
+    /// When `prefer_lpe_for_background` activates (always, battery, battery saver, or low charge).
+    pub lpe_trigger_mode: LpeTriggerMode,
+    /// Battery percentage threshold used when `lpe_trigger_mode == BatteryBelow`.
+    pub lpe_battery_threshold: u8,
     /// Process names that are never touched (case-insensitive, ".exe"
     /// optional).
     pub ignore: Vec<String>,
@@ -571,6 +593,9 @@ impl Default for EfficiencyConfig {
         Self {
             enabled: true,
             only_on_battery: false,
+            prefer_lpe_for_background: false,
+            lpe_trigger_mode: LpeTriggerMode::default(),
+            lpe_battery_threshold: 50,
             ignore: Vec::new(),
             interval_ms: 2000,
             core_rules: Vec::new(),
@@ -581,6 +606,7 @@ impl Default for EfficiencyConfig {
 impl EfficiencyConfig {
     pub fn normalize(&mut self) {
         self.interval_ms = self.interval_ms.clamp(1000, 30_000);
+        self.lpe_battery_threshold = self.lpe_battery_threshold.clamp(5, 100);
         self.ignore = self
             .ignore
             .iter()
