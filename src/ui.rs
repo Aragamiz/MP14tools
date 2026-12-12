@@ -402,9 +402,69 @@ impl SettingsApp {
     fn oem_keys_tab(&mut self, ui: &mut egui::Ui) {
         page_header(ui, "OEM 按键", "厂商热键通过 WMI HID 事件上报，按报告前缀匹配。");
 
-        let wmi_ready = self.shared.wmi_ready.load(std::sync::atomic::Ordering::Relaxed);
+        let mut changed = false;
+        let wmi_ready = self.shared.wmi_ready.load(Ordering::Relaxed);
+        let official_running = self.shared.official_osd_running.load(Ordering::Relaxed);
+        let task_installed = self.shared.stop_task_installed.load(Ordering::Relaxed);
         let last_event = self.shared.last_oem_event();
-        card(ui, None, |ui| {
+
+        card(ui, Some("官方 OSD 接管"), |ui| {
+            status_row(
+                ui,
+                if official_running {
+                    "官方 OSD (OSDUtility.exe) 正在运行（小爱/管家键会弹官方窗口）"
+                } else {
+                    "官方 OSD (OSDUtility.exe) 已停止，由 MP14Tools 接管"
+                },
+                !official_running,
+            );
+            ui.add_space(6.0);
+
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(official_running, egui::Button::new("手动停止官方 OSD"))
+                    .clicked()
+                {
+                    self.status = match crate::official_osd::stop_once_elevated() {
+                        Ok(()) => "已请求停止官方 OSDUtility.exe".to_string(),
+                        Err(error) => error,
+                    };
+                }
+
+                if task_installed {
+                    if ui.button("撤销自动停止授权").clicked() {
+                        self.status = match crate::official_osd::remove_auto_stop_task_elevated() {
+                            Ok(()) => "已请求移除自动停止计划任务".to_string(),
+                            Err(error) => error,
+                        };
+                    }
+                } else if ui.button("授权静默自动停止（弹一次 UAC）").clicked() {
+                    self.status = match crate::official_osd::install_auto_stop_task_elevated() {
+                        Ok(()) => "已请求注册自动停止计划任务".to_string(),
+                        Err(error) => error,
+                    };
+                }
+            });
+
+            ui.add_space(6.0);
+            changed |= ui
+                .checkbox(
+                    &mut self.working.oem_osd.auto_stop_official,
+                    "自动停止官方 OSD（程序启动或电脑管家重新拉起时自动静默停止）",
+                )
+                .changed();
+            if self.working.oem_osd.auto_stop_official && !task_installed {
+                hint_warn(ui, "尚未授权：请先点击上方「授权静默自动停止」完成一次性 UAC 授权。");
+            }
+
+            changed |= ui
+                .checkbox(
+                    &mut self.working.oem_osd.builtin_status_osd,
+                    "官方 OSD 停止后，由本工具按官方设定显示状态 OSD（大小写 / Fn 锁 / 麦克风 / 键盘背光 / Fn+K）",
+                )
+                .changed();
+
+            ui.add_space(4.0);
             status_row(
                 ui,
                 if wmi_ready {
@@ -414,7 +474,6 @@ impl SettingsApp {
                 },
                 wmi_ready,
             );
-            ui.add_space(4.0);
             if last_event.is_empty() {
                 hint(ui, "最近收到：暂无（按下任意 OEM 热键可在此查看实际报告前缀）");
             } else {
@@ -423,7 +482,6 @@ impl SettingsApp {
         });
         ui.add_space(CARD_GAP);
 
-        let mut changed = false;
         egui::ScrollArea::vertical().show(ui, |ui| {
             for index in 0..self.working.oem_keys.len() {
                 let key = &mut self.working.oem_keys[index];

@@ -21,6 +21,7 @@ mod input;
 mod log;
 mod notice;
 mod oemkeys;
+mod official_osd;
 mod osd;
 mod power;
 mod profiles;
@@ -105,6 +106,8 @@ fn main() {
     profiles::spawn(shared.clone());
     // Efficiency mode for background processes (no admin rights involved).
     efficiency::spawn(shared.clone());
+    // Watch official OSDUtility.exe and optionally stop it so OEM remaps take over cleanly.
+    official_osd::spawn(shared.clone());
     start_config_watcher(shared.clone());
 
     log::line("opening settings window");

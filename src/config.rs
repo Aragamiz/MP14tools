@@ -551,6 +551,28 @@ impl OsdConfig {
     }
 }
 
+/// Official Xiaomi OSD (`OSDUtility.exe`) takeover settings.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct OemOsdConfig {
+    /// Automatically stop `OSDUtility.exe` when detected running (uses the
+    /// one-time elevated scheduled task so no UAC prompt appears afterward).
+    pub auto_stop_official: bool,
+    /// Show MP14Tools' built-in status OSD for Xiaomi hardware status keys
+    /// (Caps Lock, Fn Lock, Mic Mute, Keyboard Backlight, Fn+K) while official
+    /// `OSDUtility.exe` is stopped.
+    pub builtin_status_osd: bool,
+}
+
+impl Default for OemOsdConfig {
+    fn default() -> Self {
+        Self {
+            auto_stop_official: false,
+            builtin_status_osd: true,
+        }
+    }
+}
+
 /// Root configuration object.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
@@ -561,6 +583,8 @@ pub struct Config {
     pub start_with_windows: bool,
     pub show_tray_icon: bool,
     pub osd: OsdConfig,
+    /// Official Xiaomi OSD takeover & built-in status OSD settings.
+    pub oem_osd: OemOsdConfig,
     /// Efficiency mode for background processes.
     pub efficiency: EfficiencyConfig,
     pub touchpad: TouchpadConfig,
@@ -579,6 +603,7 @@ impl Default for Config {
             start_with_windows: false,
             show_tray_icon: true,
             osd: OsdConfig::default(),
+            oem_osd: OemOsdConfig::default(),
             efficiency: EfficiencyConfig::default(),
             touchpad: TouchpadConfig::default(),
             haptics: HapticsConfig::default(),

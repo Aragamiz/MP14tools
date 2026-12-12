@@ -57,6 +57,10 @@ pub struct Shared {
     /// How many background processes the efficiency watcher currently holds in
     /// efficiency mode.
     pub efficiency_count: AtomicUsize,
+    /// True while Xiaomi's official `OSDUtility.exe` is detected running.
+    pub official_osd_running: AtomicBool,
+    /// True while the elevated `MP14Tools-StopOfficialOsd` task is installed.
+    pub stop_task_installed: AtomicBool,
     /// Runtime mute - flips from the tray without touching the config file.
     pub paused: AtomicBool,
     /// Text of the configuration file as last applied or written. Lets the
@@ -93,6 +97,8 @@ impl Shared {
             autostart_toggle_requested: AtomicBool::new(false),
             console_toggle_requested: AtomicBool::new(false),
             efficiency_count: AtomicUsize::new(0),
+            official_osd_running: AtomicBool::new(false),
+            stop_task_installed: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             config_text: Mutex::new(String::new()),
             config_generation: AtomicU64::new(0),

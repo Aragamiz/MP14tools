@@ -135,15 +135,35 @@ unsafe fn handle_object(shared: &Arc<Shared>, class: &str, object: &IWbemClassOb
     shared.set_last_oem_event(format!("{class} | Active={active:?} | {report_hex}"));
     shared.wake_ui();
 
-    let matched = {
+    let (matched, show_status_osd) = {
         let Ok(config) = shared.config.read() else {
             return;
         };
-        match_key(&config.oem_keys, &report_hex, active).cloned()
+        let matched = match_key(&config.oem_keys, &report_hex, active).cloned();
+        let show_status_osd = config.osd.enabled && config.oem_osd.builtin_status_osd;
+        (matched, show_status_osd)
     };
 
+    let mut triggered_remap = false;
     if let Some(key) = matched {
-        dispatch(shared, &key.action, &key.name);
+        if !key.action.is_unset() {
+            dispatch(shared, &key.action, &key.name);
+            triggered_remap = true;
+        }
+    }
+
+    // When official OSDUtility.exe is stopped and this event did not fire a
+    // custom key remap, show the official-style status OSD (Caps/Fn/Mic/Backlight/Fn+K).
+    if !triggered_remap
+        && show_status_osd
+        && !shared.is_paused()
+        && !shared
+            .official_osd_running
+            .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        if let Some(label) = crate::official_osd::status_osd_text(&report_hex) {
+            shared.queue_osd(label.to_string());
+        }
     }
 }
 
