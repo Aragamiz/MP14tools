@@ -58,6 +58,7 @@ pub struct SettingsApp {
     selected_oem_index: usize,
     uwp_apps: Option<Vec<(String, String)>>,
     uwp_filter: String,
+    running_procs: Vec<String>,
 }
 
 impl SettingsApp {
@@ -94,6 +95,7 @@ impl SettingsApp {
             selected_oem_index: 0,
             uwp_apps: None,
             uwp_filter: String::new(),
+            running_procs: Vec::new(),
         }
     }
 
@@ -1033,10 +1035,132 @@ impl SettingsApp {
                 hint(
                     ui,
                     &format!(
-                        "当前生效：{} 个后台进程",
-                        self.shared.efficiency_count()
+                        "当前生效：EcoQoS 后台 {} 个进程   ·   核心调度规则 {} 个进程（含子进程）",
+                        self.shared.efficiency_count(),
+                        self.shared.core_rule_count(),
                     ),
                 );
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("进程核心调度（P / E / LPE 核）").strong());
+                hint(
+                    ui,
+                    &format!(
+                        "本机核心拓扑：{}。优先模式使用 CpuSets（推荐，满载可弹性借核）；硬绑定使用 AffinityMask（严格限制在目标核）。配到 P 核的程序会自动豁免后台降频。",
+                        crate::efficiency::topology_summary(),
+                    ),
+                );
+                ui.add_space(6.0);
+
+                let mut remove_idx: Option<usize> = None;
+                for (idx, rule) in efficiency.core_rules.iter_mut().enumerate() {
+                    ui.horizontal_wrapped(|ui| {
+                        changed |= ui.checkbox(&mut rule.enabled, "").changed();
+                        changed |= ui
+                            .add(
+                                egui::TextEdit::singleline(&mut rule.process)
+                                    .desired_width(130.0)
+                                    .hint_text("进程名如 wechat"),
+                            )
+                            .changed();
+
+                        let core_label = match rule.cores {
+                            config::CoreGroup::P => "P 核",
+                            config::CoreGroup::E => "E 核",
+                            config::CoreGroup::Lpe => "LPE 核",
+                            config::CoreGroup::PE => "P+E 核",
+                            config::CoreGroup::ELpe => "E+LPE 核",
+                        };
+                        egui::ComboBox::from_id_salt(format!("core-group-{idx}"))
+                            .selected_text(core_label)
+                            .width(84.0)
+                            .show_ui(ui, |ui| {
+                                for (val, text) in [
+                                    (config::CoreGroup::P, "P 核"),
+                                    (config::CoreGroup::E, "E 核"),
+                                    (config::CoreGroup::Lpe, "LPE 核"),
+                                    (config::CoreGroup::PE, "P+E 核"),
+                                    (config::CoreGroup::ELpe, "E+LPE 核"),
+                                ] {
+                                    if ui.selectable_value(&mut rule.cores, val, text).changed() {
+                                        changed = true;
+                                    }
+                                }
+                            });
+
+                        let mode_label = match rule.mode {
+                            config::CoreBindMode::Prefer => "优先",
+                            config::CoreBindMode::Pin => "硬绑定",
+                        };
+                        egui::ComboBox::from_id_salt(format!("core-mode-{idx}"))
+                            .selected_text(mode_label)
+                            .width(72.0)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_value(
+                                        &mut rule.mode,
+                                        config::CoreBindMode::Prefer,
+                                        "优先",
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                if ui
+                                    .selectable_value(
+                                        &mut rule.mode,
+                                        config::CoreBindMode::Pin,
+                                        "硬绑定",
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            });
+
+                        changed |= ui
+                            .checkbox(&mut rule.include_children, "含子进程")
+                            .changed();
+
+                        if ui.button("删除").clicked() {
+                            remove_idx = Some(idx);
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+                if let Some(idx) = remove_idx {
+                    efficiency.core_rules.remove(idx);
+                    changed = true;
+                }
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("+ 添加空白规则").clicked() {
+                        efficiency.core_rules.push(config::CoreRule::default());
+                        changed = true;
+                    }
+                    if ui.button("刷新运行中进程列表").clicked() {
+                        self.running_procs = crate::efficiency::list_user_processes();
+                    }
+                    if !self.running_procs.is_empty() {
+                        egui::ComboBox::from_id_salt("pick-running-proc")
+                            .selected_text("从运行中进程快速添加...")
+                            .width(190.0)
+                            .show_ui(ui, |ui| {
+                                for name in &self.running_procs {
+                                    if ui.selectable_label(false, name).clicked() {
+                                        efficiency.core_rules.push(config::CoreRule {
+                                            process: name.clone(),
+                                            ..config::CoreRule::default()
+                                        });
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    }
+                });
             }
         });
 

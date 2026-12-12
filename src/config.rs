@@ -497,8 +497,58 @@ pub fn normalize_hex(value: &str) -> String {
         .collect()
 }
 
+/// Target CPU core tier for hybrid Intel/AMD processors (e.g. Panther Lake
+/// 4P + 8E + 4LPE).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CoreGroup {
+    P,
+    E,
+    #[default]
+    Lpe,
+    PE,
+    ELpe,
+}
+
+/// Soft preference (`SetProcessDefaultCpuSets`) vs hard pinning
+/// (`SetProcessAffinityMask`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CoreBindMode {
+    #[default]
+    Prefer,
+    Pin,
+}
+
+/// Per-application core scheduling rule, optionally covering all descendant
+/// child processes in its process tree.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct CoreRule {
+    pub enabled: bool,
+    /// Executable name (case-insensitive, `.exe` optional).
+    pub process: String,
+    pub cores: CoreGroup,
+    pub mode: CoreBindMode,
+    /// Apply the same rule recursively to all child processes spawned by this app.
+    pub include_children: bool,
+}
+
+impl Default for CoreRule {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            process: String::new(),
+            cores: CoreGroup::Lpe,
+            mode: CoreBindMode::Prefer,
+            include_children: true,
+        }
+    }
+}
+
 /// Background-process efficiency mode: Windows 11's "Efficiency Mode"
-/// (EcoQoS) applied to whatever is not in the foreground.
+/// (EcoQoS) applied to whatever is not in the foreground, plus optional
+/// per-process P/E/LPE core scheduling rules.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct EfficiencyConfig {
@@ -511,6 +561,9 @@ pub struct EfficiencyConfig {
     pub ignore: Vec<String>,
     /// How often foreground/background state is re-checked.
     pub interval_ms: u32,
+    /// Per-process (and process-tree) P/E/LPE core preference or hard affinity rules.
+    #[serde(default)]
+    pub core_rules: Vec<CoreRule>,
 }
 
 impl Default for EfficiencyConfig {
@@ -520,6 +573,7 @@ impl Default for EfficiencyConfig {
             only_on_battery: false,
             ignore: Vec::new(),
             interval_ms: 2000,
+            core_rules: Vec::new(),
         }
     }
 }
@@ -533,6 +587,9 @@ impl EfficiencyConfig {
             .map(|name| name.trim().to_string())
             .filter(|name| !name.is_empty())
             .collect();
+        for rule in &mut self.core_rules {
+            rule.process = rule.process.trim().to_string();
+        }
     }
 }
 

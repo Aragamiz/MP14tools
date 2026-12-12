@@ -57,6 +57,9 @@ pub struct Shared {
     /// How many background processes the efficiency watcher currently holds in
     /// efficiency mode.
     pub efficiency_count: AtomicUsize,
+    /// How many processes (including child processes) currently have a P/E/LPE
+    /// core scheduling rule applied.
+    pub core_rule_count: AtomicUsize,
     /// State of Xiaomi's official `OSDUtility.exe` (`OfficialOsdState as u8`).
     pub official_osd_state: AtomicU8,
     /// True while the elevated `MP14Tools-StopOfficialOsd` task is installed.
@@ -97,6 +100,7 @@ impl Shared {
             autostart_toggle_requested: AtomicBool::new(false),
             console_toggle_requested: AtomicBool::new(false),
             efficiency_count: AtomicUsize::new(0),
+            core_rule_count: AtomicUsize::new(0),
             official_osd_state: AtomicU8::new(0),
             stop_task_installed: AtomicBool::new(false),
             paused: AtomicBool::new(false),
@@ -178,6 +182,14 @@ impl Shared {
     /// Number of background processes the watcher holds in efficiency mode.
     pub fn efficiency_count(&self) -> usize {
         self.efficiency_count.load(Ordering::SeqCst)
+    }
+
+    pub fn set_core_rule_count(&self, count: usize) {
+        self.core_rule_count.store(count, Ordering::SeqCst);
+    }
+
+    pub fn core_rule_count(&self) -> usize {
+        self.core_rule_count.load(Ordering::SeqCst)
     }
 
     /// Record the outcome of a haptic strength write for the settings window.
