@@ -478,71 +478,6 @@ pub fn normalize_hex(value: &str) -> String {
         .collect()
 }
 
-/// Taskbar overlay: CPU load, network speed and battery power.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(default)]
-pub struct TaskbarConfig {
-    /// Master switch for the overlay window.
-    pub enabled: bool,
-    pub show_cpu: bool,
-    pub show_network: bool,
-    pub show_power: bool,
-    /// Where the overlay is anchored. The default fits the text into the gap
-    /// between the weather widget and the Start button; the fixed anchors are
-    /// for people who prefer a specific spot.
-    pub position: TaskbarPosition,
-    /// Text size in logical pixels.
-    pub font_size: f32,
-    /// Extra horizontal nudge from the anchor, in logical pixels.
-    pub offset_x: i32,
-    /// Extra vertical nudge from the centred position, in logical pixels.
-    pub offset_y: i32,
-    /// How often the overlay refreshes, in milliseconds.
-    pub update_ms: u32,
-}
-
-/// Anchor point of the taskbar overlay.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskbarPosition {
-    /// Centres the text in the gap between the weather widget and the Start
-    /// button; when the gap is too narrow the line slides right up to (but
-    /// never over) the Start button.
-    #[default]
-    Auto,
-    /// Right-aligned against the system tray. Stable regardless of the task
-    /// list, but a very full taskbar can reach into it.
-    Tray,
-    /// Directly after the weather widget, even if the line then runs into the
-    /// Start button (only fits on machines with a wide gap).
-    Widget,
-}
-
-impl Default for TaskbarConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            show_cpu: true,
-            show_network: true,
-            show_power: true,
-            position: TaskbarPosition::default(),
-            font_size: 12.0,
-            offset_x: 0,
-            offset_y: 0,
-            update_ms: 1000,
-        }
-    }
-}
-
-impl TaskbarConfig {
-    pub fn normalize(&mut self) {
-        self.font_size = self.font_size.clamp(9.0, 20.0);
-        self.offset_x = self.offset_x.clamp(-200, 400);
-        self.offset_y = self.offset_y.clamp(-20, 20);
-        self.update_ms = self.update_ms.clamp(500, 10_000);
-    }
-}
-
 /// Background-process efficiency mode: Windows 11's "Efficiency Mode"
 /// (EcoQoS) applied to whatever is not in the foreground.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -665,7 +600,7 @@ pub struct EcoSetupConfig {
 impl Default for EcoSetupConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             cpu_max_percent: 50,
             brightness_percent: 40,
             screen_off_seconds: 60,
@@ -725,8 +660,6 @@ pub struct Config {
     pub start_with_windows: bool,
     pub show_tray_icon: bool,
     pub osd: OsdConfig,
-    /// Taskbar overlay next to the weather widget.
-    pub taskbar: TaskbarConfig,
     /// Efficiency mode for background processes.
     pub efficiency: EfficiencyConfig,
     pub touchpad: TouchpadConfig,
@@ -747,7 +680,6 @@ impl Default for Config {
             start_with_windows: false,
             show_tray_icon: true,
             osd: OsdConfig::default(),
-            taskbar: TaskbarConfig::default(),
             efficiency: EfficiencyConfig::default(),
             touchpad: TouchpadConfig::default(),
             haptics: HapticsConfig::default(),
@@ -766,7 +698,6 @@ impl Config {
     /// so a hand-edited file can never push a threshold out of bounds.
     pub fn normalize(&mut self) {
         self.osd.normalize();
-        self.taskbar.normalize();
         self.efficiency.normalize();
         self.touchpad.normalize();
         self.haptics.normalize();
@@ -963,7 +894,6 @@ mod tests {
         let empty = normalized("{}");
         let defaults = Config::default();
         assert_eq!(empty.profiles, defaults.profiles);
-        assert_eq!(empty.taskbar, defaults.taskbar);
         assert_eq!(empty.efficiency, defaults.efficiency);
         assert_eq!(empty.oem_keys.len(), defaults.oem_keys.len());
 
@@ -1087,7 +1017,6 @@ mod tests {
         let config = normalized(
             r#"{
                 "osd": { "duration_ms": 0 },
-                "taskbar": { "font_size": 99, "offset_y": -500, "update_ms": 1 },
                 "efficiency": { "interval_ms": 10, "ignore": [" chrome.exe ", "", "  "] },
                 "profiles": { "poll_ms": 1 },
                 "eco_setup": { "cpu_max_percent": 1, "screen_off_seconds": 5, "script": "  " },
@@ -1095,9 +1024,6 @@ mod tests {
             }"#,
         );
         assert_eq!(config.osd.duration_ms, OSD_HOLD_RANGE.0);
-        assert_eq!(config.taskbar.font_size, 20.0);
-        assert_eq!(config.taskbar.offset_y, -20);
-        assert_eq!(config.taskbar.update_ms, 500);
         assert_eq!(config.efficiency.interval_ms, 1000);
         assert_eq!(config.efficiency.ignore, vec!["chrome.exe".to_string()]);
         assert_eq!(config.profiles.poll_ms, 500);
@@ -1112,14 +1038,12 @@ mod tests {
         let config = normalized(
             r#"{
                 "display": { "battery_action": "force", "external_refresh_rate": "highest" },
-                "profiles": { "mode": "ac_dc" },
-                "taskbar": { "position": "tray" }
+                "profiles": { "mode": "ac_dc" }
             }"#,
         );
         assert_eq!(config.display.battery_action, BatteryAction::Force);
         assert_eq!(config.display.external_refresh_rate, ExternalRate::Highest);
         assert_eq!(config.profiles.mode, ProfileMode::AcDc);
-        assert_eq!(config.taskbar.position, TaskbarPosition::Tray);
     }
 
     #[test]
@@ -1145,6 +1069,6 @@ mod tests {
         );
         assert_eq!(config.oem_keys[0].report_hex, "01-23-01");
         assert_eq!(config.oem_keys[1].report_hex, "01-1B");
-        assert!(config.eco_setup.enabled);
+        assert!(!config.eco_setup.enabled);
     }
 }

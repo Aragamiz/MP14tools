@@ -490,8 +490,10 @@ impl SettingsApp {
         ui.add_space(CARD_GAP);
         self.monitors_card(ui);
         ui.add_space(CARD_GAP);
-        self.battery_card(ui);
-        ui.add_space(CARD_GAP);
+        if self.working.eco_setup.enabled {
+            self.battery_card(ui);
+            ui.add_space(CARD_GAP);
+        }
         self.eco_card(ui);
         ui.add_space(CARD_GAP);
         self.efficiency_card(ui);
@@ -507,19 +509,15 @@ impl SettingsApp {
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 changed |= ui
-                    .checkbox(&mut self.working.profiles.enabled, "1. 自动档位切换")
+                    .checkbox(&mut self.working.profiles.enabled, "自动档位切换")
                     .changed();
                 ui.add_space(12.0);
                 changed |= ui
-                    .checkbox(&mut self.working.taskbar.enabled, "2. 任务栏实时监控")
+                    .checkbox(&mut self.working.efficiency.enabled, "后台进程效率模式")
                     .changed();
                 ui.add_space(12.0);
                 changed |= ui
-                    .checkbox(&mut self.working.efficiency.enabled, "3. 后台进程效率模式")
-                    .changed();
-                ui.add_space(12.0);
-                changed |= ui
-                    .checkbox(&mut self.working.eco_setup.enabled, "4. Windows 省电设置")
+                    .checkbox(&mut self.working.eco_setup.enabled, "Windows 省电设置与电池卡片")
                     .changed();
             });
         });
@@ -1312,108 +1310,6 @@ impl SettingsApp {
                 {
                     self.working.osd.duration_ms =
                         (duration as u32).clamp(config::OSD_HOLD_RANGE.0, config::OSD_HOLD_RANGE.1);
-                    changed = true;
-                }
-            }
-        });
-
-        ui.add_space(CARD_GAP);
-        card(ui, Some("任务栏显示"), |ui| {
-            hint(
-                ui,
-                "在任务栏上显示实时状态；透明无背景，深色模式白字、浅色模式黑字。",
-            );
-            ui.add_space(4.0);
-
-            changed |= ui
-                .checkbox(&mut self.working.taskbar.enabled, "启用任务栏显示")
-                .changed();
-            if self.working.taskbar.enabled {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label("位置");
-                    egui::ComboBox::from_id_salt("taskbar-position")
-                        .selected_text(match self.working.taskbar.position {
-                            config::TaskbarPosition::Auto => "自动（推荐）",
-                            config::TaskbarPosition::Tray => "托盘左侧（右对齐）",
-                            config::TaskbarPosition::Widget => "天气挂件后",
-                        })
-                        .width(170.0)
-                        .show_ui(ui, |ui| {
-                            for (value, label, detail) in [
-                                (
-                                    config::TaskbarPosition::Auto,
-                                    "自动（推荐）",
-                                    "在天气挂件与开始按钮之间的空档里居中；空档放不下时自动贴紧开始按钮左侧",
-                                ),
-                                (
-                                    config::TaskbarPosition::Tray,
-                                    "托盘左侧（右对齐）",
-                                    "贴在系统托盘左边；任务栏图标排得很满时，文字会压到最后一个图标上",
-                                ),
-                                (
-                                    config::TaskbarPosition::Widget,
-                                    "天气挂件后",
-                                    "紧跟在天气挂件后面，不再避让开始按钮；这一段放得下文字时才好看",
-                                ),
-                            ] {
-                                let selected = self.working.taskbar.position == value;
-                                if ui
-                                    .selectable_label(selected, label)
-                                    .on_hover_text(detail)
-                                    .clicked()
-                                    && !selected
-                                {
-                                    self.working.taskbar.position = value;
-                                    changed = true;
-                                }
-                            }
-                        });
-                });
-                ui.add_space(4.0);
-                changed |= ui
-                    .checkbox(&mut self.working.taskbar.show_cpu, "显示 CPU 占用")
-                    .changed();
-                changed |= ui
-                    .checkbox(&mut self.working.taskbar.show_network, "显示网速（↓下载 ↑上传）")
-                    .changed();
-                changed |= ui
-                    .checkbox(
-                        &mut self.working.taskbar.show_power,
-                        "显示功耗（电池放电功率；插电显示 AC）",
-                    )
-                    .changed();
-                ui.add_space(4.0);
-
-                let mut font = self.working.taskbar.font_size;
-                if ui
-                    .add(
-                        egui::Slider::new(&mut font, 9.0..=20.0)
-                            .step_by(0.5)
-                            .text("字号"),
-                    )
-                    .changed()
-                {
-                    self.working.taskbar.font_size = font;
-                    changed = true;
-                }
-                let mut offset = self.working.taskbar.offset_x;
-                if ui
-                    .add(egui::Slider::new(&mut offset, -100..=400).text("水平微调（像素）"))
-                    .changed()
-                {
-                    self.working.taskbar.offset_x = offset;
-                    changed = true;
-                }
-                let mut offset_y = self.working.taskbar.offset_y;
-                if ui
-                    .add(
-                        egui::Slider::new(&mut offset_y, -20..=20)
-                            .text("垂直微调（像素，正数向下）"),
-                    )
-                    .changed()
-                {
-                    self.working.taskbar.offset_y = offset_y;
                     changed = true;
                 }
             }

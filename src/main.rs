@@ -1,6 +1,6 @@
 //! MP14Tools - a small, single-process tray tool: remaps the touchpad's deep
 //! press and vendor (OEM) hotkeys, and drives the power-saving features
-//! (display profiles, background efficiency mode, taskbar readout).
+//! (display profiles, background efficiency mode).
 //!
 //! Layout: one UI thread (eframe), one shell thread (tray icon + OSD), one raw
 //! input thread (touchpad) and one mostly-blocked thread per WMI event class.
@@ -27,7 +27,6 @@ mod osd;
 mod power;
 mod profiles;
 mod state;
-mod taskbar;
 mod touchpad;
 mod tray;
 mod ui;
@@ -106,8 +105,6 @@ fn main() {
     // The battery-saver driven display profiles are their own subsystem; the
     // original battery policy above stays off unless `display.enabled` is set.
     profiles::spawn(shared.clone());
-    // Taskbar overlay: CPU / network / battery, next to the weather widget.
-    taskbar::spawn(shared.clone());
     // Efficiency mode for background processes (no admin rights involved).
     efficiency::spawn(shared.clone());
     start_config_watcher(shared.clone());
