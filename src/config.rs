@@ -546,21 +546,6 @@ impl Default for CoreRule {
     }
 }
 
-/// Condition under which background processes are forced to prefer LPE cores.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum LpeTriggerMode {
-    /// Always active whenever efficiency mode is running.
-    #[default]
-    Always,
-    /// Only when running on battery power.
-    OnBattery,
-    /// Only when Windows Battery Saver is turned on.
-    BatterySaver,
-    /// Only when on battery and battery charge is at or below `lpe_battery_threshold`%.
-    BatteryBelow,
-}
-
 /// Background-process efficiency mode: Windows 11's "Efficiency Mode"
 /// (EcoQoS) applied to whatever is not in the foreground, plus optional
 /// per-process P/E/LPE core scheduling rules.
@@ -574,10 +559,16 @@ pub struct EfficiencyConfig {
     /// Also set `SetProcessDefaultCpuSets` to LPE cores for every background
     /// windowed process throttled by EcoQoS (restored when returning to foreground).
     pub prefer_lpe_for_background: bool,
-    /// When `prefer_lpe_for_background` activates (always, battery, battery saver, or low charge).
-    pub lpe_trigger_mode: LpeTriggerMode,
-    /// Battery percentage threshold used when `lpe_trigger_mode == BatteryBelow`.
+    /// Coexisting conditions for `prefer_lpe_for_background`. When all three
+    /// are false, LPE preference is always active while enabled.
+    pub lpe_on_battery: bool,
+    pub lpe_on_battery_saver: bool,
+    pub lpe_on_battery_below: bool,
+    /// Battery percentage threshold used when `lpe_on_battery_below` is true.
     pub lpe_battery_threshold: u8,
+    /// When multiple LPE conditions are checked: `false` = any checked condition
+    /// triggers (OR), `true` = all checked conditions must hold (AND).
+    pub lpe_match_all: bool,
     /// Process names that are never touched (case-insensitive, ".exe"
     /// optional).
     pub ignore: Vec<String>,
@@ -594,8 +585,11 @@ impl Default for EfficiencyConfig {
             enabled: true,
             only_on_battery: false,
             prefer_lpe_for_background: false,
-            lpe_trigger_mode: LpeTriggerMode::default(),
+            lpe_on_battery: false,
+            lpe_on_battery_saver: false,
+            lpe_on_battery_below: false,
             lpe_battery_threshold: 50,
+            lpe_match_all: false,
             ignore: Vec::new(),
             interval_ms: 2000,
             core_rules: Vec::new(),

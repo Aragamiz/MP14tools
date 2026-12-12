@@ -61,6 +61,7 @@ pub struct SettingsApp {
     running_apps: Vec<crate::efficiency::RunningApp>,
     app_search: String,
     apps_windowed_only: bool,
+    app_picker_open: bool,
     apps_rx: Option<std::sync::mpsc::Receiver<Vec<crate::efficiency::RunningApp>>>,
 }
 
@@ -101,6 +102,7 @@ impl SettingsApp {
             running_apps: Vec::new(),
             app_search: String::new(),
             apps_windowed_only: true,
+            app_picker_open: false,
             apps_rx: None,
         }
     }
@@ -791,8 +793,6 @@ impl SettingsApp {
             "自动档位切换、当前显示器、后台进程效率模式。",
         );
 
-        self.master_switches_card(ui);
-        ui.add_space(CARD_GAP);
         self.profiles_card(ui);
         ui.add_space(CARD_GAP);
         self.monitors_card(ui);
@@ -800,27 +800,6 @@ impl SettingsApp {
         self.efficiency_card(ui);
         ui.add_space(CARD_GAP);
         self.legacy_display_card(ui);
-    }
-
-    /// Unified master switches for all newly introduced modules.
-    fn master_switches_card(&mut self, ui: &mut egui::Ui) {
-        let mut changed = false;
-        card(ui, Some("新功能总开关"), |ui| {
-            hint(ui, "可在此一键开启或关闭以下引入的扩展功能（关闭后不运行、不占位）。");
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                changed |= ui
-                    .checkbox(&mut self.working.profiles.enabled, "自动档位切换")
-                    .changed();
-                ui.add_space(12.0);
-                changed |= ui
-                    .checkbox(&mut self.working.efficiency.enabled, "后台进程效率模式")
-                    .changed();
-            });
-        });
-        if changed {
-            self.mark_dirty();
-        }
     }
 
     /// Refresh rate and HDR per state, plus the master switch.
@@ -1025,41 +1004,24 @@ impl SettingsApp {
                     .changed();
                 if efficiency.prefer_lpe_for_background {
                     ui.indent("lpe-trigger-cond", |ui| {
+                        hint(ui, "触发条件（可多选共存；全不勾选 = 始终开启）：");
                         ui.horizontal_wrapped(|ui| {
-                            ui.label("生效条件");
-                            let cond_label = match efficiency.lpe_trigger_mode {
-                                config::LpeTriggerMode::Always => "始终开启",
-                                config::LpeTriggerMode::OnBattery => "仅电池供电时",
-                                config::LpeTriggerMode::BatterySaver => "仅节电模式开启时",
-                                config::LpeTriggerMode::BatteryBelow => "仅电池电量低于阈值时",
-                            };
-                            egui::ComboBox::from_id_salt("lpe-trigger-mode")
-                                .selected_text(cond_label)
-                                .width(175.0)
-                                .show_ui(ui, |ui| {
-                                    for (val, text) in [
-                                        (config::LpeTriggerMode::Always, "始终开启"),
-                                        (config::LpeTriggerMode::OnBattery, "仅电池供电时"),
-                                        (config::LpeTriggerMode::BatterySaver, "仅节电模式开启时"),
-                                        (
-                                            config::LpeTriggerMode::BatteryBelow,
-                                            "仅电池电量低于阈值时",
-                                        ),
-                                    ] {
-                                        if ui
-                                            .selectable_value(
-                                                &mut efficiency.lpe_trigger_mode,
-                                                val,
-                                                text,
-                                            )
-                                            .changed()
-                                        {
-                                            changed = true;
-                                        }
-                                    }
-                                });
+                            changed |= ui
+                                .checkbox(&mut efficiency.lpe_on_battery, "电池供电时")
+                                .changed();
+                            ui.add_space(8.0);
+                            changed |= ui
+                                .checkbox(&mut efficiency.lpe_on_battery_saver, "节电模式开启时")
+                                .changed();
+                            ui.add_space(8.0);
+                            changed |= ui
+                                .checkbox(&mut efficiency.lpe_on_battery_below, "电量低于阈值时")
+                                .changed();
+                        });
 
-                            if efficiency.lpe_trigger_mode == config::LpeTriggerMode::BatteryBelow {
+                        if efficiency.lpe_on_battery_below {
+                            ui.horizontal(|ui| {
+                                ui.label("电量阈值");
                                 let mut pct = efficiency.lpe_battery_threshold as i32;
                                 if ui
                                     .add(egui::Slider::new(&mut pct, 5..=100).suffix(" %"))
@@ -1068,8 +1030,37 @@ impl SettingsApp {
                                     efficiency.lpe_battery_threshold = pct.clamp(5, 100) as u8;
                                     changed = true;
                                 }
-                            }
-                        });
+                            });
+                        }
+
+                        let checked_count = efficiency.lpe_on_battery as u8
+                            + efficiency.lpe_on_battery_saver as u8
+                            + efficiency.lpe_on_battery_below as u8;
+                        if checked_count >= 2 {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(egui::RichText::new("多条件关系").size(12.0).weak());
+                                if ui
+                                    .radio_value(
+                                        &mut efficiency.lpe_match_all,
+                                        false,
+                                        "满足任一条件即触发",
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                if ui
+                                    .radio_value(
+                                        &mut efficiency.lpe_match_all,
+                                        true,
+                                        "需同时满足所有已选条件",
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            });
+                        }
                     });
                 }
                 ui.add_space(8.0);
@@ -1199,60 +1190,100 @@ impl SettingsApp {
                     changed = true;
                 }
 
-                // Poll background app sampler result if ready.
-                if let Some(rx) = &self.apps_rx {
-                    if let Ok(apps) = rx.try_recv() {
-                        self.running_apps = apps;
-                        self.apps_rx = None;
-                    }
-                }
-
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("+ 添加空白规则").clicked() {
                         efficiency.core_rules.push(config::CoreRule::default());
                         changed = true;
                     }
-                    let loading = self.apps_rx.is_some();
+                    if ui.button("按应用添加（按 CPU 使用率排序）...").clicked() {
+                        self.app_picker_open = true;
+                        self.start_app_sampling();
+                    }
+                });
+            }
+        });
+
+        if changed {
+            self.working.efficiency = efficiency;
+            self.mark_dirty();
+        }
+    }
+
+    fn start_app_sampling(&mut self) {
+        if self.apps_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.apps_rx = Some(rx);
+        let shared_wake = self.shared.clone();
+        std::thread::spawn(move || {
+            let apps = crate::efficiency::sample_running_apps();
+            let _ = tx.send(apps);
+            shared_wake.wake_ui();
+        });
+    }
+
+    /// Dedicated modal window for picking running apps sorted by CPU usage.
+    fn show_app_picker_window(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.apps_rx {
+            if let Ok(apps) = rx.try_recv() {
+                self.running_apps = apps;
+                self.apps_rx = None;
+            }
+        }
+
+        if !self.app_picker_open {
+            return;
+        }
+
+        let mut open = self.app_picker_open;
+        let mut added_any = false;
+        let loading = self.apps_rx.is_some();
+
+        egui::Window::new("选择运行中的应用（按 CPU 使用率排序）")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size(egui::vec2(580.0, 440.0))
+            .min_size(egui::vec2(440.0, 320.0))
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("搜索");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.app_search)
+                            .desired_width(210.0)
+                            .hint_text("输入应用窗口名或 .exe..."),
+                    );
+                    ui.checkbox(&mut self.apps_windowed_only, "仅显示有窗口的应用");
                     if ui
                         .add_enabled(
                             !loading,
                             egui::Button::new(if loading {
-                                "采样 CPU 中..."
+                                "采样中..."
                             } else {
-                                "按应用添加（按 CPU 使用率排序）"
+                                "重新采样 CPU"
                             }),
                         )
                         .clicked()
                     {
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        self.apps_rx = Some(rx);
-                        let shared_wake = self.shared.clone();
-                        std::thread::spawn(move || {
-                            let apps = crate::efficiency::sample_running_apps();
-                            let _ = tx.send(apps);
-                            shared_wake.wake_ui();
-                        });
+                        self.start_app_sampling();
                     }
                 });
 
-                if !self.running_apps.is_empty() {
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("搜索应用");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.app_search)
-                                .desired_width(180.0)
-                                .hint_text("输入应用名或 .exe..."),
-                        );
-                        ui.checkbox(&mut self.apps_windowed_only, "仅显示有窗口的应用");
-                    });
-                    ui.add_space(4.0);
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
 
+                if loading && self.running_apps.is_empty() {
+                    hint(ui, "正在采样各应用实时 CPU 使用率（约 0.25 秒）...");
+                } else {
                     let filter = self.app_search.trim().to_lowercase();
+                    let list_height = (ui.available_height() - 36.0).max(200.0);
                     egui::ScrollArea::vertical()
-                        .id_salt("running-apps-picker")
-                        .max_height(170.0)
+                        .id_salt("modal-running-apps-list")
+                        .max_height(list_height)
                         .show(ui, |ui| {
                             let mut shown = 0usize;
                             for app in &self.running_apps {
@@ -1271,37 +1302,61 @@ impl SettingsApp {
                                     }
                                 }
                                 shown += 1;
+                                let already = self.working.efficiency.core_rules.iter().any(|r| {
+                                    r.process.eq_ignore_ascii_case(&app.exe_name)
+                                        || r.process.eq_ignore_ascii_case(
+                                            app.exe_name.strip_suffix(".exe").unwrap_or(&app.exe_name),
+                                        )
+                                });
+
                                 ui.horizontal(|ui| {
-                                    let label = match &app.window_title {
-                                        Some(title) => format!(
-                                            "{title}  ({})   ·   CPU {:.1}%   ·   {} 进程",
-                                            app.exe_name, app.cpu_percent, app.proc_count
-                                        ),
-                                        None => format!(
-                                            "{}   ·   CPU {:.1}%   ·   {} 进程",
-                                            app.exe_name, app.cpu_percent, app.proc_count
-                                        ),
-                                    };
-                                    if ui.small_button("+ 添加").clicked() {
-                                        efficiency.core_rules.push(config::CoreRule {
+                                    if already {
+                                        ui.add_enabled(false, egui::Button::new("已添加").small());
+                                    } else if ui.small_button("+ 添加").clicked() {
+                                        self.working.efficiency.core_rules.push(config::CoreRule {
                                             process: app.exe_name.clone(),
                                             ..config::CoreRule::default()
                                         });
-                                        changed = true;
+                                        added_any = true;
                                     }
-                                    ui.label(egui::RichText::new(label).size(12.0));
+
+                                    let cpu_text = format!("CPU {:4.1}%", app.cpu_percent);
+                                    ui.label(
+                                        egui::RichText::new(cpu_text)
+                                            .monospace()
+                                            .size(12.0)
+                                            .strong(),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format!("{} 进程", app.proc_count))
+                                            .size(11.5)
+                                            .weak(),
+                                    );
+                                    let name_text = match &app.window_title {
+                                        Some(title) => format!("{title}  ({})", app.exe_name),
+                                        None => app.exe_name.clone(),
+                                    };
+                                    ui.label(egui::RichText::new(name_text).size(12.5));
                                 });
+                                ui.add_space(3.0);
                             }
                             if shown == 0 {
-                                hint(ui, "没有匹配的应用（可取消勾选「仅显示有窗口的应用」或调整关键词）。");
+                                hint(
+                                    ui,
+                                    "没有匹配的应用（可取消勾选「仅显示有窗口的应用」或调整关键词）。",
+                                );
                             }
                         });
                 }
-            }
-        });
 
-        if changed {
-            self.working.efficiency = efficiency;
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    hint(ui, "添加后可在主页面为每条规则选择 P / E / LPE 核与优先/硬绑定。");
+                });
+            });
+
+        self.app_picker_open = open;
+        if added_any {
             self.mark_dirty();
         }
     }
@@ -1640,6 +1695,8 @@ impl eframe::App for SettingsApp {
                 Tab::General => self.general_tab(ui),
             });
         });
+
+        self.show_app_picker_window(ui.ctx());
 
         // The live pressure readout needs a heartbeat, but only while a finger
         // is actually on the touchpad. A touchpad that keeps reporting idle

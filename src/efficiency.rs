@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
 };
 
-use crate::config::{CoreBindMode, CoreGroup, CoreRule, LpeTriggerMode};
+use crate::config::{CoreBindMode, CoreGroup, CoreRule};
 use crate::state::Shared;
 
 #[link(name = "kernel32")]
@@ -324,29 +324,46 @@ pub fn spawn(shared: Arc<Shared>) {
 fn run(shared: Arc<Shared>) {
     let mut active = false;
     loop {
-        let (enabled, only_battery, prefer_lpe_bg, lpe_mode, lpe_threshold, interval_ms, ignore, core_rules) =
-            match shared.config.read() {
-                Ok(config) => (
-                    config.efficiency.enabled,
-                    config.efficiency.only_on_battery,
-                    config.efficiency.prefer_lpe_for_background,
-                    config.efficiency.lpe_trigger_mode,
-                    config.efficiency.lpe_battery_threshold,
-                    config.efficiency.interval_ms,
-                    config.efficiency.ignore.clone(),
-                    config.efficiency.core_rules.clone(),
-                ),
-                Err(_) => (
-                    false,
-                    false,
-                    false,
-                    LpeTriggerMode::Always,
-                    50,
-                    2000,
-                    Vec::new(),
-                    Vec::new(),
-                ),
-            };
+        let (
+            enabled,
+            only_battery,
+            prefer_lpe_bg,
+            lpe_on_battery,
+            lpe_on_saver,
+            lpe_on_below,
+            lpe_threshold,
+            lpe_match_all,
+            interval_ms,
+            ignore,
+            core_rules,
+        ) = match shared.config.read() {
+            Ok(config) => (
+                config.efficiency.enabled,
+                config.efficiency.only_on_battery,
+                config.efficiency.prefer_lpe_for_background,
+                config.efficiency.lpe_on_battery,
+                config.efficiency.lpe_on_battery_saver,
+                config.efficiency.lpe_on_battery_below,
+                config.efficiency.lpe_battery_threshold,
+                config.efficiency.lpe_match_all,
+                config.efficiency.interval_ms,
+                config.efficiency.ignore.clone(),
+                config.efficiency.core_rules.clone(),
+            ),
+            Err(_) => (
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                50,
+                false,
+                2000,
+                Vec::new(),
+                Vec::new(),
+            ),
+        };
 
         std::thread::sleep(Duration::from_millis(interval_ms as u64));
 
@@ -365,19 +382,16 @@ fn run(shared: Arc<Shared>) {
         }
 
         let lpe_active = prefer_lpe_bg
-            && match lpe_mode {
-                LpeTriggerMode::Always => true,
-                LpeTriggerMode::OnBattery => on_battery,
-                LpeTriggerMode::BatterySaver => {
-                    crate::display::battery_saver_on().unwrap_or(false)
-                }
-                LpeTriggerMode::BatteryBelow => {
-                    on_battery
-                        && crate::display::battery_percent()
-                            .map(|p| p <= lpe_threshold)
-                            .unwrap_or(false)
-                }
-            };
+            && evaluate_lpe_conditions(
+                lpe_on_battery,
+                lpe_on_saver,
+                lpe_on_below,
+                lpe_threshold,
+                lpe_match_all,
+                on_battery,
+                crate::display::battery_saver_on().unwrap_or(false),
+                crate::display::battery_percent(),
+            );
 
         let (core_count, p_core_pids, all_rule_pids) = sweep_core_rules(&core_rules);
         shared.set_core_rule_count(core_count);
@@ -939,10 +953,54 @@ fn key_of(name: &str) -> String {
         .unwrap_or(lower)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn evaluate_lpe_conditions(
+    on_battery_cond: bool,
+    on_saver_cond: bool,
+    on_below_cond: bool,
+    threshold: u8,
+    match_all: bool,
+    is_on_battery: bool,
+    is_saver_on: bool,
+    battery_pct: Option<u8>,
+) -> bool {
+    let mut results = Vec::with_capacity(3);
+    if on_battery_cond {
+        results.push(is_on_battery);
+    }
+    if on_saver_cond {
+        results.push(is_saver_on);
+    }
+    if on_below_cond {
+        results.push(battery_pct.map(|p| p <= threshold).unwrap_or(false));
+    }
+    if results.is_empty() {
+        return true;
+    }
+    if match_all {
+        results.into_iter().all(|v| v)
+    } else {
+        results.into_iter().any(|v| v)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{CpuTopology, RawCpuSet};
+    use super::{evaluate_lpe_conditions, CpuTopology, RawCpuSet};
     use crate::config::CoreGroup;
+
+    #[test]
+    fn coexisting_lpe_conditions_support_or_and_modes() {
+        // No condition checked -> always active
+        assert!(evaluate_lpe_conditions(false, false, false, 50, false, false, false, Some(90)));
+        // OR mode: battery saver OR charge <= 40%
+        assert!(evaluate_lpe_conditions(false, true, true, 40, false, true, false, Some(35)));
+        assert!(evaluate_lpe_conditions(false, true, true, 40, false, false, true, Some(90)));
+        assert!(!evaluate_lpe_conditions(false, true, true, 40, false, true, false, Some(60)));
+        // AND mode: on battery AND charge <= 40%
+        assert!(!evaluate_lpe_conditions(true, false, true, 40, true, false, false, Some(30)));
+        assert!(evaluate_lpe_conditions(true, false, true, 40, true, true, false, Some(30)));
+    }
 
     #[test]
     fn classifies_panther_lake_4p_8e_4lpe_by_eff_and_llc() {

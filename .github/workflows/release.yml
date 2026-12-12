@@ -126,7 +126,10 @@ jobs:
         run: |
           $exe = 'build\obj\release\mp14tools.exe'
           $info = (Get-Item $exe).VersionInfo
-          $expected = '${{ steps.version.outputs.version }}.0'
+          $ver = '${{ steps.version.outputs.version }}'
+          $parts = @($ver -split '[^0-9]+' | Where-Object { $_ -ne '' })
+          while ($parts.Count -lt 4) { $parts += '0' }
+          $expected = ($parts[0..3] -join '.')
           # An empty string when the resource block is missing, instead of a
           # confusing "cannot call a method on a null-valued expression".
           $fileVersion = "$($info.FileVersion)".Trim()
@@ -189,12 +192,21 @@ jobs:
           Add-Content -Path $body -Value "- SHA256: ``${{ steps.check.outputs.hash }}``"
           Add-Content -Path $body -Value "- FileVersion: ``${{ steps.check.outputs.fileVersion }}``"
 
+          $isPrerelease = $version -match '-'
           if (gh release view $tag 2>$null) {
               # A release for this tag already exists - replace its asset and its
               # body instead of failing the run.
               gh release upload $tag $asset --clobber
-              gh release edit $tag --notes-file $body
+              if ($isPrerelease) {
+                  gh release edit $tag --notes-file $body --prerelease
+              } else {
+                  gh release edit $tag --notes-file $body
+              }
               return
           }
 
-          gh release create $tag --title "MP14Tools $version" --verify-tag --notes-file $body $asset
+          if ($isPrerelease) {
+              gh release create $tag --title "MP14Tools $version" --verify-tag --prerelease --notes-file $body $asset
+          } else {
+              gh release create $tag --title "MP14Tools $version" --verify-tag --notes-file $body $asset
+          }
