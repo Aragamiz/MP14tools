@@ -189,19 +189,33 @@ unsafe fn handle_object(shared: &Arc<Shared>, class: &str, object: &IWbemClassOb
     }
 
     // When official OSDUtility.exe is stopped and this event did not fire a
-    // custom key remap, show the official-style status OSD (Caps/Fn/Mic/Backlight/Fn+K).
-    if !triggered_remap
-        && show_status_osd
-        && !shared.is_paused()
-        && !crate::official_osd::OfficialOsdState::from_u8(
-            shared
-                .official_osd_state
-                .load(std::sync::atomic::Ordering::Relaxed),
-        )
-        .is_active()
-    {
-        if let Some(label) = crate::official_osd::status_osd_text(&report_hex) {
-            shared.queue_osd(label.to_string());
+    // custom key remap, execute user-space official fallbacks (e.g. F8/F9) and
+    // show the official-style status OSD (Caps/Fn/Mic/Backlight/Fn+K).
+    let official_active = crate::official_osd::OfficialOsdState::from_u8(
+        shared
+            .official_osd_state
+            .load(std::sync::atomic::Ordering::Relaxed),
+    )
+    .is_active();
+    if !triggered_remap && !shared.is_paused() && !official_active {
+        if active != Some(false) {
+            if let Some(action) = crate::official_osd::official_fallback_action(&report_hex) {
+                match crate::input::send(&action) {
+                    Ok(sent) => {
+                        crate::log::line(&format!("official fallback: {report_hex} -> {sent}"));
+                    }
+                    Err(error) => {
+                        crate::log::line(&format!(
+                            "official fallback failed ({report_hex}): {error}"
+                        ));
+                    }
+                }
+            }
+        }
+        if show_status_osd {
+            if let Some(label) = crate::official_osd::status_osd_text(&report_hex) {
+                shared.queue_osd(label.to_string());
+            }
         }
     }
 }

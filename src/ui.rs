@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 
 use crate::catalog;
-use crate::config::{self, Action, BatteryAction, Config, ExternalRate, HapticsConfig};
+use crate::config::{self, Action, Config, HapticsConfig, ProfileSwitchAction};
 use crate::state::Shared;
 
 const WINDOW_TITLE: &str = "MP14Tools";
@@ -35,7 +35,8 @@ const SAVE_DEBOUNCE: Duration = Duration::from_millis(450);
 enum Tab {
     Touchpad,
     OemKeys,
-    DisplayPower,
+    Display,
+    Power,
     Log,
     General,
 }
@@ -245,7 +246,8 @@ impl SettingsApp {
         for (tab, label) in [
             (Tab::Touchpad, "触摸板"),
             (Tab::OemKeys, "OEM 按键"),
-            (Tab::DisplayPower, "显示与省电"),
+            (Tab::Display, "显示"),
+            (Tab::Power, "省电"),
             (Tab::Log, "日志"),
             (Tab::General, "通用"),
         ] {
@@ -539,8 +541,9 @@ impl SettingsApp {
             }
 
             let available_w = ui.available_width();
-            let left_w = (available_w * 0.36).clamp(185.0, 250.0);
-            let right_w = (available_w - left_w - 14.0).max(260.0);
+            let col_gap = 12.0;
+            let left_w = (available_w * 0.34).clamp(185.0, 230.0);
+            let right_w = (available_w - left_w - col_gap).max(260.0);
 
             ui.horizontal(|ui| {
                 if ui.button("全部设为使用官方功能").clicked() {
@@ -556,15 +559,19 @@ impl SettingsApp {
             ui.add_space(6.0);
 
             ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = col_gap;
+
                 // Left column: selectable OEM key list
                 ui.allocate_ui_with_layout(
-                    egui::vec2(left_w, 380.0),
+                    egui::vec2(left_w, 390.0),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         card(ui, Some("选择按键"), |ui| {
+                            ui.set_min_height(340.0);
                             egui::ScrollArea::vertical()
                                 .id_salt("oem-left-list")
-                                .max_height(340.0)
+                                .max_height(330.0)
+                                .auto_shrink([false, false])
                                 .show(ui, |ui| {
                                     for index in 0..self.working.oem_keys.len() {
                                         let key = &self.working.oem_keys[index];
@@ -579,34 +586,26 @@ impl SettingsApp {
                                             "已停用".to_string()
                                         };
                                         let selected = self.selected_oem_index == index;
-                                        let label = format!("{title}\n  {summary}");
-                                        if ui
-                                            .add_sized(
-                                                egui::vec2(ui.available_width(), 0.0),
-                                                egui::Button::selectable(selected, label),
-                                            )
-                                            .clicked()
-                                        {
+                                        if oem_key_item(ui, selected, &title, &summary).clicked() {
                                             self.selected_oem_index = index;
                                         }
-                                        ui.add_space(2.0);
+                                        ui.add_space(3.0);
                                     }
                                 });
                         });
                     },
                 );
 
-                ui.add_space(10.0);
-
                 // Right column: action editor for the selected OEM key
                 let selected_idx = self.selected_oem_index;
                 ui.allocate_ui_with_layout(
-                    egui::vec2(right_w, 380.0),
+                    egui::vec2(right_w, 390.0),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         let key_title = self.working.oem_keys[selected_idx].name.clone();
                         let card_title = format!("按键功能：{key_title}");
                         card(ui, Some(&card_title), |ui| {
+                            ui.set_min_height(340.0);
                             let key = &mut self.working.oem_keys[selected_idx];
 
                             ui.horizontal(|ui| {
@@ -619,11 +618,14 @@ impl SettingsApp {
 
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
-                                ui.label("报告前缀");
+                                ui.add_sized(
+                                    egui::vec2(64.0, 22.0),
+                                    egui::Label::new("报告前缀"),
+                                );
                                 changed |= ui
                                     .add(
                                         egui::TextEdit::singleline(&mut key.report_hex)
-                                            .desired_width(200.0)
+                                            .desired_width(210.0)
                                             .hint_text("01-23-01"),
                                     )
                                     .changed();
@@ -633,7 +635,7 @@ impl SettingsApp {
                             ui.separator();
                             ui.add_space(8.0);
 
-                            // Action mode: 0 = None, 1 = Key/Combo, 2 = Launch Program/UWP
+                            // Action mode: 0 = Official, 1 = Key/Combo, 2 = Launch Program/UWP
                             let mut mode: u8 = if key.action.is_launch() {
                                 2
                             } else if key.action.target.is_some() {
@@ -642,9 +644,9 @@ impl SettingsApp {
                                 0
                             };
 
+                            ui.label(egui::RichText::new("动作类型").strong());
+                            ui.add_space(2.0);
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(egui::RichText::new("动作类型").strong());
-                                ui.add_space(6.0);
                                 if ui.radio_value(&mut mode, 0, "使用官方功能").clicked() {
                                     key.action.target = None;
                                     key.action.modifiers.clear();
@@ -675,7 +677,7 @@ impl SettingsApp {
                                 0 => {
                                     hint(
                                         ui,
-                                        "当前使用官方原厂功能；冻结官方 OSD 后，状态键会自动显示内置状态 OSD。",
+                                        "当前使用官方原厂功能；冻结官方 OSD 后，状态键会自动显示内置状态 OSD，F8/F9 由本工具接管拉起。",
                                     );
                                 }
                                 1 => {
@@ -695,7 +697,7 @@ impl SettingsApp {
                                         if ui
                                             .add(
                                                 egui::TextEdit::singleline(&mut launch)
-                                                    .desired_width((ui.available_width() - 90.0).max(160.0))
+                                                    .desired_width((ui.available_width() - 94.0).max(160.0))
                                                     .hint_text("如 C:\\App\\foo.exe、ms-settings: 或 shell:AppsFolder\\..."),
                                             )
                                             .changed()
@@ -712,11 +714,14 @@ impl SettingsApp {
 
                                     ui.add_space(6.0);
                                     ui.horizontal(|ui| {
-                                        ui.label("启动参数");
+                                        ui.add_sized(
+                                            egui::vec2(64.0, 22.0),
+                                            egui::Label::new("启动参数"),
+                                        );
                                         if ui
                                             .add(
                                                 egui::TextEdit::singleline(&mut args)
-                                                    .desired_width(220.0)
+                                                    .desired_width(210.0)
                                                     .hint_text("可选（UWP 应用留空）"),
                                             )
                                             .changed()
@@ -805,52 +810,99 @@ impl SettingsApp {
         }
     }
 
-    /// The merged "显示与省电" page: profile switching, live monitor status, the
-    /// Windows power-scheme settings and the legacy display policy, as one
-    /// stack of cards.
-    fn display_power_tab(&mut self, ui: &mut egui::Ui) {
+    /// "显示" page: unified automatic display switching (profiles + optional popup notice)
+    /// and live monitor status (internal panel controlled; external monitors status-only).
+    fn display_tab(&mut self, ui: &mut egui::Ui) {
         page_header(
             ui,
-            "显示与省电",
-            "自动档位切换、当前显示器、后台进程效率模式。",
+            "显示",
+            "按电源状态自动调节内屏刷新率与 HDR，或弹出快捷切换通知；外接显示器仅提示状态。",
         );
 
         self.profiles_card(ui);
         ui.add_space(CARD_GAP);
         self.monitors_card(ui);
-        ui.add_space(CARD_GAP);
-        self.efficiency_card(ui);
-        ui.add_space(CARD_GAP);
-        self.legacy_display_card(ui);
     }
 
-    /// Refresh rate and HDR per state, plus the master switch.
+    /// "省电" page: merged background process efficiency mode (EcoQoS) and
+    /// individual P / E / LPE core scheduling.
+    fn power_tab(&mut self, ui: &mut egui::Ui) {
+        page_header(
+            ui,
+            "省电",
+            "合并管理后台进程效率模式（EcoQoS）与异构核调度，支持针对个别耗电后台或游戏进行单独调度。",
+        );
+
+        self.efficiency_card(ui);
+    }
+
+    /// Unified automatic display switching card (direct switch or interactive notice).
     fn profiles_card(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
         let mut profiles = self.working.profiles.clone();
         let mut mode = profiles.mode;
+        let mut action = profiles.action;
         let mode_text = match mode {
             config::ProfileMode::BatterySaver => "节电模式开关（默认）",
             config::ProfileMode::AcDc => "插拔电源",
         };
+        let action_text = match action {
+            ProfileSwitchAction::Direct => "直接切换（自动应用并弹 OSD）",
+            ProfileSwitchAction::Notify => "弹出通知（显示 60/120 Hz 与 HDR 按钮）",
+        };
 
-        card(ui, Some("自动档位切换"), |ui| {
-            hint(ui, "按电源状态自动切换屏幕档位；每一档可以单独设定刷新率与 HDR。");
+        card(ui, Some("自动显示调节"), |ui| {
+            hint(
+                ui,
+                "按电源状态自动调节内屏刷新率与 HDR；可选直接切换，或弹出通知手动一键切换（仅限内屏，外屏只提示状态）。",
+            );
             ui.add_space(8.0);
 
             changed |= ui
-                .checkbox(&mut profiles.enabled, "启用自动档位切换")
+                .checkbox(&mut profiles.enabled, "启用自动显示调节")
                 .changed();
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                ui.label("自动切换模式");
+                egui::ComboBox::from_id_salt("profile-switch-action")
+                    .selected_text(action_text)
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        for (value, label, detail) in [
+                            (
+                                ProfileSwitchAction::Direct,
+                                "直接切换（自动应用并弹 OSD）",
+                                "档位变化时直接把内屏切换到目标刷新率与 HDR，并显示 OSD 提示",
+                            ),
+                            (
+                                ProfileSwitchAction::Notify,
+                                "弹出通知（显示 60/120 Hz 与 HDR 按钮）",
+                                "档位变化或唤醒时弹出底部通知，提供内屏 60/120 Hz 刷新率与 HDR 开关按钮；外屏仅展示状态",
+                            ),
+                        ] {
+                            let selected = action == value;
+                            if ui
+                                .selectable_label(selected, label)
+                                .on_hover_text(detail)
+                                .clicked()
+                                && !selected
+                            {
+                                action = value;
+                                changed = true;
+                            }
+                        }
+                    });
+            });
             ui.add_space(10.0);
 
             egui::Grid::new("profiles-grid")
-                .num_columns(4)
-                .spacing(egui::vec2(16.0, 12.0))
+                .num_columns(3)
+                .spacing(egui::vec2(20.0, 12.0))
                 .show(ui, |ui| {
                     ui.label(egui::RichText::new("状态").size(12.0).weak());
-                    ui.label(egui::RichText::new("刷新率").size(12.0).weak());
-                    ui.label(egui::RichText::new("HDR").size(12.0).weak());
-                    ui.label(egui::RichText::new("含外屏").size(12.0).weak());
+                    ui.label(egui::RichText::new("内屏刷新率").size(12.0).weak());
+                    ui.label(egui::RichText::new("内屏 HDR").size(12.0).weak());
                     ui.end_row();
 
                     profile_row(
@@ -918,11 +970,15 @@ impl SettingsApp {
             });
 
             ui.add_space(4.0);
-            hint(ui, "「不动」表示该档不碰对应设置；关掉总开关后，下面这些设置也不再自动应用。");
+            hint(
+                ui,
+                "「不动」表示该档不碰对应设置；所有自动调节与通知按钮均仅限内屏，外接显示器保持原样。",
+            );
         });
 
         if changed {
             profiles.mode = mode;
+            profiles.action = action;
             self.working.profiles = profiles;
             self.mark_dirty();
         }
@@ -931,7 +987,10 @@ impl SettingsApp {
     /// Live monitor list plus the manual "run once" trigger.
     fn monitors_card(&mut self, ui: &mut egui::Ui) {
         card(ui, Some("当前显示器"), |ui| {
-            hint(ui, "面板与 HDR 状态来自系统报告；不用真的插拔电源，也能用下面的按钮验证档位设置。");
+            hint(
+                ui,
+                "面板与 HDR 状态来自系统报告；外屏仅提示当前状态，不参与自动切换。",
+            );
             ui.add_space(8.0);
 
             let displays = crate::display::list_cached();
@@ -967,6 +1026,13 @@ impl SettingsApp {
                     } else {
                         ui.label(egui::RichText::new("不支持 HDR").size(12.0).weak());
                     }
+                    if !state.internal {
+                        ui.label(
+                            egui::RichText::new("（仅提示状态）")
+                                .size(11.5)
+                                .weak(),
+                        );
+                    }
                 });
             }
 
@@ -975,13 +1041,17 @@ impl SettingsApp {
                 if ui.button("刷新列表").clicked() {
                     crate::display::invalidate();
                 }
+                let trigger_label = match self.working.profiles.action {
+                    ProfileSwitchAction::Direct => "按当前电源状态执行一次",
+                    ProfileSwitchAction::Notify => "按当前电源状态弹出通知",
+                };
                 if ui
-                    .button("按当前电源状态执行一次")
-                    .on_hover_text("不需要真的插拔电源就能验证设置")
+                    .button(trigger_label)
+                    .on_hover_text("不需要真的插拔电源就能验证自动切换或通知按钮效果")
                     .clicked()
                 {
-                    crate::power::request(crate::power::Event::Manual);
-                    self.status = "已请求执行一次显示调节".to_string();
+                    crate::profiles::request(crate::profiles::WakeReason::Manual);
+                    self.status = "已请求执行一次显示状态检查".to_string();
                 }
             });
 
@@ -993,21 +1063,21 @@ impl SettingsApp {
         });
     }
 
-    /// Windows 11 efficiency mode applied to background processes.
+    /// Merged Windows 11 efficiency mode (EcoQoS) + hybrid core scheduling.
     fn efficiency_card(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
         let mut efficiency = self.working.efficiency.clone();
 
-        card(ui, Some("后台进程效率模式"), |ui| {
+        card(ui, Some("进程效率模式与核心调度"), |ui| {
             hint(
                 ui,
-                "把不在前台、有窗口的程序设为 Windows 11「效率模式」（降频、优先小核），\
-                 回到前台立即恢复；系统进程与忽略列表里的程序不动。不需要管理员权限。",
+                "统一管理后台进程效率模式（EcoQoS）与异构核（P / E / LPE）调度：\
+                 自动将后台窗口压入低功耗模式并可优先使用 LPE 核，同时支持针对个别耗电后台或游戏进行单独调度。无需管理员权限。",
             );
-            ui.add_space(4.0);
+            ui.add_space(6.0);
 
             changed |= ui
-                .checkbox(&mut efficiency.enabled, "启用（可替代能源之星X 这类工具）")
+                .checkbox(&mut efficiency.enabled, "启用进程效率模式与核心调度")
                 .changed();
 
             if efficiency.enabled {
@@ -1015,128 +1085,160 @@ impl SettingsApp {
                 changed |= ui
                     .checkbox(&mut efficiency.only_on_battery, "只在电池供电时启用")
                     .changed();
-                changed |= ui
-                    .checkbox(
-                        &mut efficiency.prefer_lpe_for_background,
-                        "强制后台进程优先使用 LPE 核（切回前台自动恢复）",
-                    )
-                    .on_hover_text(
-                        "在 EcoQoS 基础上叠加 CpuSets 软优先，把后台窗口程序集中到 LPE 核；已有自定义核心规则的进程按规则优先",
-                    )
-                    .changed();
-                if efficiency.prefer_lpe_for_background {
-                    ui.indent("lpe-trigger-cond", |ui| {
-                        hint(ui, "触发条件（可多选共存；全不勾选 = 始终开启）：");
-                        ui.horizontal_wrapped(|ui| {
-                            changed |= ui
-                                .checkbox(&mut efficiency.lpe_on_battery, "电池供电时")
-                                .changed();
-                            ui.add_space(8.0);
-                            changed |= ui
-                                .checkbox(&mut efficiency.lpe_on_battery_saver, "节电模式开启时")
-                                .changed();
-                            ui.add_space(8.0);
-                            changed |= ui
-                                .checkbox(
-                                    &mut efficiency.lpe_on_dc_power_saving,
-                                    "拔电+省电双模式",
-                                )
-                                .on_hover_text(
-                                    "拔掉电源且处于 Windows 节电模式或小米 Fn+K 续航/静谧模式时强制 LPE 优先",
-                                )
-                                .changed();
-                            ui.add_space(8.0);
-                            changed |= ui
-                                .checkbox(&mut efficiency.lpe_on_battery_below, "电量低于阈值时")
-                                .changed();
-                        });
 
-                        if efficiency.lpe_on_battery_below {
-                            ui.horizontal(|ui| {
-                                ui.label("电量阈值");
-                                let mut pct = efficiency.lpe_battery_threshold as i32;
-                                if ui
-                                    .add(egui::Slider::new(&mut pct, 5..=100).suffix(" %"))
-                                    .changed()
-                                {
-                                    efficiency.lpe_battery_threshold = pct.clamp(5, 100) as u8;
-                                    changed = true;
-                                }
-                            });
-                        }
-
-                        let checked_count = efficiency.lpe_on_battery as u8
-                            + efficiency.lpe_on_battery_saver as u8
-                            + efficiency.lpe_on_dc_power_saving as u8
-                            + efficiency.lpe_on_battery_below as u8;
-                        if checked_count >= 2 {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(egui::RichText::new("多条件关系").size(12.0).weak());
-                                if ui
-                                    .radio_value(
-                                        &mut efficiency.lpe_match_all,
-                                        false,
-                                        "满足任一条件即触发",
-                                    )
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                                if ui
-                                    .radio_value(
-                                        &mut efficiency.lpe_match_all,
-                                        true,
-                                        "需同时满足所有已选条件",
-                                    )
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                            });
-                        }
-                    });
-                }
-                ui.add_space(8.0);
-
-                ui.label(
-                    egui::RichText::new("忽略列表（每行一个进程名，可省略 .exe）").size(12.0),
-                );
-                let mut text = efficiency.ignore.join("\n");
-                if ui
-                    .add(
-                        egui::TextEdit::multiline(&mut text)
-                            .desired_rows(3)
-                            .desired_width(360.0)
-                            .hint_text("例如：\nchrome\nwechat"),
-                    )
-                    .changed()
-                {
-                    efficiency.ignore = text
-                        .lines()
-                        .map(|line| line.trim().to_string())
-                        .filter(|line| !line.is_empty())
-                        .collect();
-                    changed = true;
-                }
-
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 hint(
                     ui,
                     &format!(
-                        "当前生效：EcoQoS 后台 {} 个进程   ·   核心调度规则 {} 个进程（含子进程）",
+                        "当前生效：EcoQoS 后台 {} 个进程   ·   单独核心调度 {} 个进程（含子进程）",
                         self.shared.efficiency_count(),
                         self.shared.core_rule_count(),
                     ),
                 );
 
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                ui.label(egui::RichText::new("后台进程效率模式（EcoQoS）").strong());
+                changed |= ui
+                    .checkbox(
+                        &mut efficiency.eco_qos_enabled,
+                        "自动将不在前台的有窗口程序设为 Windows 11「效率模式」（回到前台立即恢复）",
+                    )
+                    .changed();
+
+                if efficiency.eco_qos_enabled {
+                    ui.indent("eco-qos-options", |ui| {
+                        changed |= ui
+                            .checkbox(
+                                &mut efficiency.prefer_lpe_for_background,
+                                "强制后台进程优先使用 LPE 核（切回前台自动恢复）",
+                            )
+                            .on_hover_text(
+                                "在 EcoQoS 基础上叠加 CpuSets 软优先，把后台窗口程序集中到 LPE 核；已有单独核心规则的进程按规则优先",
+                            )
+                            .changed();
+                        if efficiency.prefer_lpe_for_background {
+                            ui.indent("lpe-trigger-cond", |ui| {
+                                hint(ui, "触发条件（可多选共存；全不勾选 = 始终开启）：");
+                                ui.horizontal_wrapped(|ui| {
+                                    changed |= ui
+                                        .checkbox(&mut efficiency.lpe_on_battery, "电池供电时")
+                                        .changed();
+                                    ui.add_space(8.0);
+                                    changed |= ui
+                                        .checkbox(
+                                            &mut efficiency.lpe_on_battery_saver,
+                                            "节电模式开启时",
+                                        )
+                                        .changed();
+                                    ui.add_space(8.0);
+                                    changed |= ui
+                                        .checkbox(
+                                            &mut efficiency.lpe_on_dc_power_saving,
+                                            "拔电+省电双模式",
+                                        )
+                                        .on_hover_text(
+                                            "拔掉电源且处于 Windows 节电模式或小米 Fn+K 续航/静谧模式时强制 LPE 优先",
+                                        )
+                                        .changed();
+                                    ui.add_space(8.0);
+                                    changed |= ui
+                                        .checkbox(
+                                            &mut efficiency.lpe_on_battery_below,
+                                            "电量低于阈值时",
+                                        )
+                                        .changed();
+                                });
+
+                                if efficiency.lpe_on_battery_below {
+                                    ui.horizontal(|ui| {
+                                        ui.label("电量阈值");
+                                        let mut pct = efficiency.lpe_battery_threshold as i32;
+                                        if ui
+                                            .add(egui::Slider::new(&mut pct, 5..=100).suffix(" %"))
+                                            .changed()
+                                        {
+                                            efficiency.lpe_battery_threshold =
+                                                pct.clamp(5, 100) as u8;
+                                            changed = true;
+                                        }
+                                    });
+                                }
+
+                                let checked_count = efficiency.lpe_on_battery as u8
+                                    + efficiency.lpe_on_battery_saver as u8
+                                    + efficiency.lpe_on_dc_power_saving as u8
+                                    + efficiency.lpe_on_battery_below as u8;
+                                if checked_count >= 2 {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("多条件关系").size(12.0).weak(),
+                                        );
+                                        if ui
+                                            .radio_value(
+                                                &mut efficiency.lpe_match_all,
+                                                false,
+                                                "满足任一条件即触发",
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                        if ui
+                                            .radio_value(
+                                                &mut efficiency.lpe_match_all,
+                                                true,
+                                                "需同时满足所有已选条件",
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    });
+                                }
+                            });
+                        }
+
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new("忽略列表（每行一个进程名，可省略 .exe）")
+                                .size(12.0),
+                        );
+                        let mut text = efficiency.ignore.join("\n");
+                        if ui
+                            .add(
+                                egui::TextEdit::multiline(&mut text)
+                                    .desired_rows(3)
+                                    .desired_width(360.0)
+                                    .hint_text("例如：\nchrome\nwechat"),
+                            )
+                            .changed()
+                        {
+                            efficiency.ignore = text
+                                .lines()
+                                .map(|line| line.trim().to_string())
+                                .filter(|line| !line.is_empty())
+                                .collect();
+                            changed = true;
+                        }
+                    });
+                }
+
                 ui.add_space(10.0);
                 ui.separator();
                 ui.add_space(8.0);
-                ui.label(egui::RichText::new("进程核心调度（P / E / LPE 核）").strong());
+                ui.label(
+                    egui::RichText::new("单独核心调度（针对个别耗电后台或游戏进行单独调度）")
+                        .strong(),
+                );
                 hint(
                     ui,
                     &format!(
-                        "本机核心拓扑：{}。优先模式使用 CpuSets（推荐，满载可弹性借核）；硬绑定使用 AffinityMask（严格限制在目标核）。配到 P 核的程序会自动豁免后台降频。",
+                        "针对个别耗电后台或游戏进行单独调度：可将高耗电后台（如管家、网盘、浏览器等）单独限制到 E / LPE 核省电，\
+                         或将游戏与高负载程序指定到 P / P+E 核（配到 P 核的程序会自动豁免后台降频）。\n\
+                         本机核心拓扑：{}。优先模式使用 CpuSets（推荐，满载可弹性借核）；硬绑定使用 AffinityMask（严格限制在目标核）。",
                         crate::efficiency::topology_summary(),
                     ),
                 );
@@ -1394,110 +1496,6 @@ impl SettingsApp {
         }
     }
 
-    /// The original battery display policy, folded away: it writes the same
-    /// refresh rate as the profile switching, so it stays off by default.
-    fn legacy_display_card(&mut self, ui: &mut egui::Ui) {
-        let mut changed = false;
-        let mut display = self.working.display.clone();
-
-        egui::CollapsingHeader::new("高级：内置电池显示策略（与自动档位切换二选一）")
-            .id_salt("legacy-display-policy")
-            .show(ui, |ui| {
-                ui.add_space(6.0);
-                hint_warn(
-                    ui,
-                    "原版的电池切换逻辑；它和上面的档位切换都会写刷新率，同时开着会互相争夺。\
-                     0.4 起默认关闭，建议保持关闭。",
-                );
-                ui.add_space(10.0);
-
-                changed |= ui.checkbox(&mut display.enabled, "启用显示调节").changed();
-                ui.add_space(10.0);
-
-                ui.horizontal(|ui| {
-                    ui.label("切到电池供电时：");
-                    for (action, label, tooltip) in [
-                        (BatteryAction::Off, "不处理", "只在日志里记录，不动显示设置"),
-                        (BatteryAction::Notify, "通知确认", "弹出提示，点了按钮才切换"),
-                        (BatteryAction::Force, "直接切换", "立即切换，然后告知结果"),
-                    ] {
-                        let selected = display.battery_action == action;
-                        if ui
-                            .selectable_label(selected, label)
-                            .on_hover_text(tooltip)
-                            .clicked()
-                            && !selected
-                        {
-                            display.battery_action = action;
-                            changed = true;
-                        }
-                    }
-                });
-
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label("内屏档位：");
-                    for rate in crate::config::INTERNAL_RATES {
-                        let selected = display.internal_refresh_rate == rate;
-                        if ui
-                            .selectable_label(selected, format!("{rate} Hz"))
-                            .on_hover_text("电池供电时把内屏切到这个档位")
-                            .clicked()
-                            && !selected
-                        {
-                            display.internal_refresh_rate = rate;
-                            changed = true;
-                        }
-                    }
-                    ui.add_space(10.0);
-                    ui.label("外屏档位：");
-                    for (target, label, tooltip) in [
-                        (
-                            ExternalRate::Highest,
-                            "最高档",
-                            "电池供电时让外屏跑在它的最高可用档",
-                        ),
-                        (ExternalRate::Hz60, "60 Hz", "电池供电时把外屏切到 60 Hz"),
-                    ] {
-                        let selected = display.external_refresh_rate == target;
-                        if ui
-                            .selectable_label(selected, label)
-                            .on_hover_text(tooltip)
-                            .clicked()
-                            && !selected
-                        {
-                            display.external_refresh_rate = target;
-                            changed = true;
-                        }
-                    }
-                });
-
-                ui.add_space(6.0);
-                changed |= ui
-                    .checkbox(
-                        &mut display.hdr_check,
-                        "电池模式下检测内屏 HDR，并提供「关闭 HDR」按钮",
-                    )
-                    .changed();
-
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    changed |= ui.checkbox(&mut display.internal, "内屏").changed();
-                    changed |= ui.checkbox(&mut display.external, "外屏").changed();
-                    ui.add_space(6.0);
-                    hint(ui, "没勾选的那类屏幕不会被切换刷新率；HDR 只针对内屏。");
-                });
-            });
-
-        if changed {
-            self.working.display = display;
-            // The policy thread reacts to the new switches without waiting for
-            // the save debounce.
-            crate::power::request(crate::power::Event::Manual);
-            self.mark_dirty();
-        }
-    }
-
     /// Console window and log file location.
     fn log_tab(&mut self, ui: &mut egui::Ui) {
         page_header(ui, "日志", "运行日志既写入文件，也可以同时显示在一个实时窗口里。");
@@ -1723,7 +1721,8 @@ impl eframe::App for SettingsApp {
             egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
                 Tab::Touchpad => self.touchpad_tab(ui),
                 Tab::OemKeys => self.oem_keys_tab(ui),
-                Tab::DisplayPower => self.display_power_tab(ui),
+                Tab::Display => self.display_tab(ui),
+                Tab::Power => self.power_tab(ui),
                 Tab::Log => self.log_tab(ui),
                 Tab::General => self.general_tab(ui),
             });
@@ -1741,9 +1740,8 @@ impl eframe::App for SettingsApp {
             ui.ctx().request_repaint_after(Duration::from_millis(80));
         }
 
-        // The battery readout is the only live value on the merged page; a slow
-        // heartbeat keeps it current without waking the loop otherwise.
-        if self.tab == Tab::DisplayPower {
+        // Slow heartbeat keeps display status & live efficiency counts fresh.
+        if self.tab == Tab::Display || self.tab == Tab::Power {
             ui.ctx().request_repaint_after(Duration::from_secs(2));
         }
     }
@@ -2292,8 +2290,8 @@ fn card<R>(
         })
         .inner
 }
-/// One row of the profile grid: the state's name on the left, the refresh-rate
-/// and HDR pickers in the middle, "also external" on the right.
+/// One row of the profile grid: the state's name on the left, the internal
+/// panel's refresh-rate and HDR pickers on the right.
 fn profile_row(
     ui: &mut egui::Ui,
     name: &str,
@@ -2329,15 +2327,62 @@ fn profile_row(
         }
     });
 
-    if ui
-        .checkbox(&mut profile.external, "")
-        .on_hover_text("开启后，该档位的刷新率也会应用到外接显示器")
-        .changed()
-    {
-        *changed = true;
+    ui.end_row();
+}
+
+/// Left-aligned two-line selectable item for the OEM key list.
+fn oem_key_item(ui: &mut egui::Ui, selected: bool, title: &str, summary: &str) -> egui::Response {
+    let width = (ui.available_width() - 4.0).max(120.0);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, 46.0), egui::Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let radius = egui::CornerRadius::same(6);
+        let visuals = ui.style().interact_selectable(&response, selected);
+        if selected {
+            ui.painter()
+                .rect_filled(rect, radius, ui.visuals().selection.bg_fill);
+            let bar = egui::Rect::from_center_size(
+                rect.left_center() + egui::vec2(4.0, 0.0),
+                egui::vec2(3.0, 22.0),
+            );
+            ui.painter()
+                .rect_filled(bar, egui::CornerRadius::same(2), egui::Color32::WHITE);
+        } else if response.hovered() {
+            ui.painter()
+                .rect_filled(rect, radius, visuals.weak_bg_fill);
+        }
+
+        let title_color = if selected {
+            egui::Color32::WHITE
+        } else {
+            ui.visuals().text_color()
+        };
+        let summary_color = if selected {
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 215)
+        } else {
+            ui.visuals().weak_text_color()
+        };
+
+        let clipped = ui.painter().with_clip_rect(rect.shrink2(egui::vec2(10.0, 0.0)));
+        let text_left = rect.left() + 12.0;
+        clipped.text(
+            egui::pos2(text_left, rect.top() + 7.0),
+            egui::Align2::LEFT_TOP,
+            title,
+            egui::FontId::proportional(13.0),
+            title_color,
+        );
+        clipped.text(
+            egui::pos2(text_left, rect.top() + 25.0),
+            egui::Align2::LEFT_TOP,
+            summary,
+            egui::FontId::proportional(11.5),
+            summary_color,
+        );
     }
 
-    ui.end_row();
+    response
 }
 
 /// One left-aligned, full-width navigation row, Windows 11 style.

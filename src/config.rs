@@ -237,31 +237,7 @@ impl LogConfig {
 }
 
 /// What to do when the machine switches to battery power.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum BatteryAction {
-    /// Leave the display alone.
-    Off,
-    /// Offer the switch and wait for the button to be clicked.
-    #[default]
-    Notify,
-    /// Switch without asking, and say so afterwards.
-    Force,
-}
-
-/// Target of an externally connected display while on battery.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum ExternalRate {
-    /// Set the display to the highest mode it offers at the current resolution.
-    #[serde(rename = "highest")]
-    Highest,
-    /// Set the display to 60 Hz.
-    #[default]
-    #[serde(rename = "60hz")]
-    Hz60,
-}
-
-/// The two modes the built-in panel is offered as a battery target.
+/// The two modes the built-in panel is offered at.
 pub const INTERNAL_RATES: [u32; 2] = [60, 120];
 
 /// Snap a hand-edited value onto the two rates the panel is offered at.
@@ -273,66 +249,20 @@ pub fn nearest_internal_rate(value: u32) -> u32 {
     }
 }
 
-/// Battery refresh-rate switching and HDR checks (the "smart refresh rate"
-/// behaviour of the reference machine's own tool, reimplemented here).
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(default)]
-pub struct DisplayConfig {
-    /// Master switch; while false nothing below runs.
-    pub enabled: bool,
-    /// What to do on the AC -> battery transition.
-    pub battery_action: BatteryAction,
-    /// Mode the built-in panel is switched to on battery: 60 or 120 Hz. The
-    /// closest available mode not above it is used.
-    pub internal_refresh_rate: u32,
-    /// Mode externally connected displays are switched to on battery.
-    pub external_refresh_rate: ExternalRate,
-    /// Watch the built-in panel's HDR and offer to turn it off while on battery.
-    pub hdr_check: bool,
-    /// The built-in panel takes part.
-    pub internal: bool,
-    /// Externally connected displays take part.
-    pub external: bool,
-}
-
-impl Default for DisplayConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            battery_action: BatteryAction::Notify,
-            internal_refresh_rate: INTERNAL_RATES[0],
-            external_refresh_rate: ExternalRate::Hz60,
-            hdr_check: true,
-            internal: true,
-            external: true,
-        }
-    }
-}
-
-impl DisplayConfig {
-    /// Keep a hand-edited file on the modes the panel is actually offered at.
-    pub fn normalize(&mut self) {
-        self.internal_refresh_rate = nearest_internal_rate(self.internal_refresh_rate);
-    }
-}
-
-/// One power profile: what the display should look like while it is in effect,
-/// plus an optional command to run on entry.
+/// One power profile for the built-in panel, plus an optional command to run
+/// on entry.
 ///
-/// This is the part the battery-driven [`DisplayConfig`] cannot express - it
-/// covers "plugged in", "on battery" and "battery saver is on" separately, and
-/// it can turn HDR *on* again, not only off.
+/// External monitors are never modified by automatic profile switching; only
+/// their live status is surfaced in the UI / notices.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Profile {
     /// Target refresh rate of the built-in panel, snapped to the rates the
     /// panel is offered at (60 or 120). `0` leaves the refresh rate alone.
     pub refresh: u32,
-    /// HDR state to enforce: `Some(true)` turns it on, `Some(false)` turns it
-    /// off, `None` leaves HDR alone in this profile.
+    /// HDR state to enforce on the built-in panel: `Some(true)` turns it on,
+    /// `Some(false)` turns it off, `None` leaves HDR alone in this profile.
     pub hdr: Option<bool>,
-    /// Also apply the refresh rate to externally connected displays.
-    pub external: bool,
     /// Optional command run on entering the profile, without a console window.
     ///
     /// This is the escape hatch for everything a no-admin tool cannot do
@@ -346,7 +276,6 @@ impl Default for Profile {
         Self {
             refresh: INTERNAL_RATES[0],
             hdr: Some(false),
-            external: false,
             command: String::new(),
         }
     }
@@ -375,15 +304,28 @@ pub enum ProfileMode {
     AcDc,
 }
 
-/// Refresh-rate / HDR profiles, and the battery-saver switch that drives them.
+/// How the unified display policy acts when a profile change requires
+/// switching the internal panel's refresh rate or HDR.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileSwitchAction {
+    /// Immediately switch the internal panel's refresh rate / HDR and show OSD.
+    #[default]
+    Direct,
+    /// Pop up an interactive notification with 60/120 Hz and HDR buttons
+    /// (internal panel only; external monitors are shown as read-only status).
+    Notify,
+}
+
+/// Refresh-rate / HDR profiles for the built-in panel, and how transitions are applied.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct ProfilesConfig {
-    /// Master switch. On by default in this fork - the profile switching is the
-    /// feature it was forked for. Set it to false to keep the display untouched
-    /// and use only the touchpad/hotkey side of the tool.
+    /// Master switch for automatic display switching.
     pub enabled: bool,
     pub mode: ProfileMode,
+    /// Direct switch or interactive popup notification.
+    pub action: ProfileSwitchAction,
     /// Plugged in, battery saver off: 120 Hz and HDR on by default.
     pub high: Profile,
     /// On battery, battery saver off: 60 Hz and HDR off by default.
@@ -395,7 +337,7 @@ pub struct ProfilesConfig {
     pub high_only_on_ac: bool,
     /// How often the power source and the battery-saver flag are polled.
     /// `GetSystemPowerStatus` reads a handful of bytes, so a short interval is
-    /// cheap; it is not worth registering for power-setting notifications.
+    /// cheap; power broadcasts also wake the thread immediately.
     pub poll_ms: u64,
 }
 
@@ -404,10 +346,10 @@ impl Default for ProfilesConfig {
         Self {
             enabled: true,
             mode: ProfileMode::BatterySaver,
+            action: ProfileSwitchAction::Direct,
             high: Profile {
                 refresh: INTERNAL_RATES[1],
                 hdr: Some(true),
-                external: false,
                 command: String::new(),
             },
             medium: Profile::default(),
@@ -552,9 +494,12 @@ impl Default for CoreRule {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct EfficiencyConfig {
-    /// Master switch.
+    /// Master switch for the unified efficiency & core scheduling engine.
     pub enabled: bool,
-    /// Only throttle while the machine is on battery.
+    /// Enable automatic Windows 11 Efficiency Mode (EcoQoS) for background
+    /// windowed processes.
+    pub eco_qos_enabled: bool,
+    /// Only run efficiency & core scheduling while the machine is on battery.
     pub only_on_battery: bool,
     /// Also set `SetProcessDefaultCpuSets` to LPE cores for every background
     /// windowed process throttled by EcoQoS (restored when returning to foreground).
@@ -586,6 +531,7 @@ impl Default for EfficiencyConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            eco_qos_enabled: true,
             only_on_battery: false,
             prefer_lpe_for_background: false,
             lpe_on_battery: false,
@@ -689,8 +635,7 @@ pub struct Config {
     pub efficiency: EfficiencyConfig,
     pub touchpad: TouchpadConfig,
     pub haptics: HapticsConfig,
-    pub display: DisplayConfig,
-    /// Refresh-rate / HDR profiles, driven by the battery-saver switch.
+    /// Refresh-rate / HDR profiles for the built-in panel.
     pub profiles: ProfilesConfig,
     pub oem_keys: Vec<OemKey>,
 }
@@ -707,7 +652,6 @@ impl Default for Config {
             efficiency: EfficiencyConfig::default(),
             touchpad: TouchpadConfig::default(),
             haptics: HapticsConfig::default(),
-            display: DisplayConfig::default(),
             profiles: ProfilesConfig::default(),
             oem_keys: default_oem_keys(),
         }
@@ -724,7 +668,6 @@ impl Config {
         self.efficiency.normalize();
         self.touchpad.normalize();
         self.haptics.normalize();
-        self.display.normalize();
         self.profiles.normalize();
         for key in &mut self.oem_keys {
             if let Some(short) = legacy_overlong_oem_prefix(&key.report_hex) {
@@ -933,7 +876,7 @@ mod tests {
         let defaults = Config::default();
         assert_eq!(loaded.profiles, defaults.profiles);
         assert_eq!(loaded.haptics, defaults.haptics);
-        assert_eq!(loaded.display, defaults.display);
+        assert_eq!(loaded.efficiency, defaults.efficiency);
     }
 
     #[test]
@@ -1039,28 +982,28 @@ mod tests {
             r#"{
                 "osd": { "duration_ms": 0 },
                 "efficiency": { "interval_ms": 10, "ignore": [" chrome.exe ", "", "  "] },
-                "profiles": { "poll_ms": 1 },
-                "display": { "internal_refresh_rate": 144 }
+                "profiles": { "poll_ms": 1, "high": { "refresh": 144 } }
             }"#,
         );
         assert_eq!(config.osd.duration_ms, OSD_HOLD_RANGE.0);
         assert_eq!(config.efficiency.interval_ms, 1000);
+        assert!(config.efficiency.eco_qos_enabled);
         assert_eq!(config.efficiency.ignore, vec!["chrome.exe".to_string()]);
         assert_eq!(config.profiles.poll_ms, 500);
-        assert_eq!(config.display.internal_refresh_rate, 120);
+        assert_eq!(config.profiles.high.refresh, 120);
     }
 
     #[test]
     fn enum_values_use_their_documented_spelling() {
         let config = normalized(
             r#"{
-                "display": { "battery_action": "force", "external_refresh_rate": "highest" },
-                "profiles": { "mode": "ac_dc" }
+                "profiles": { "mode": "ac_dc", "action": "notify" },
+                "efficiency": { "eco_qos_enabled": false }
             }"#,
         );
-        assert_eq!(config.display.battery_action, BatteryAction::Force);
-        assert_eq!(config.display.external_refresh_rate, ExternalRate::Highest);
         assert_eq!(config.profiles.mode, ProfileMode::AcDc);
+        assert_eq!(config.profiles.action, ProfileSwitchAction::Notify);
+        assert!(!config.efficiency.eco_qos_enabled);
     }
 
     #[test]

@@ -23,7 +23,6 @@ mod notice;
 mod oemkeys;
 mod official_osd;
 mod osd;
-mod power;
 mod profiles;
 mod state;
 mod touchpad;
@@ -111,9 +110,7 @@ fn main() {
     oemkeys::spawn(shared.clone());
     tray::spawn(shared.clone());
     haptics::spawn(shared.clone());
-    power::spawn(shared.clone());
-    // The battery-saver driven display profiles are their own subsystem; the
-    // original battery policy above stays off unless `display.enabled` is set.
+    // Unified display switching (auto-apply or interactive popup notification).
     profiles::spawn(shared.clone());
     // Efficiency mode for background processes (no admin rights involved).
     efficiency::spawn(shared.clone());

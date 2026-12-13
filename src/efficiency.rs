@@ -323,9 +323,11 @@ pub fn spawn(shared: Arc<Shared>) {
 
 fn run(shared: Arc<Shared>) {
     let mut active = false;
+    let mut eco_active = false;
     loop {
         let (
             enabled,
+            eco_qos_enabled,
             only_battery,
             prefer_lpe_bg,
             lpe_on_battery,
@@ -340,6 +342,7 @@ fn run(shared: Arc<Shared>) {
         ) = match shared.config.read() {
             Ok(config) => (
                 config.efficiency.enabled,
+                config.efficiency.eco_qos_enabled,
                 config.efficiency.only_on_battery,
                 config.efficiency.prefer_lpe_for_background,
                 config.efficiency.lpe_on_battery,
@@ -354,6 +357,7 @@ fn run(shared: Arc<Shared>) {
             ),
             Err(_) => (
                 false,
+                true,
                 false,
                 false,
                 false,
@@ -374,6 +378,7 @@ fn run(shared: Arc<Shared>) {
         if !enabled || (only_battery && !on_battery) {
             if active {
                 active = false;
+                eco_active = false;
                 let restored = clear_throttled();
                 crate::log::line(&format!(
                     "efficiency: stopped, restored {restored} process(es)"
@@ -384,35 +389,47 @@ fn run(shared: Arc<Shared>) {
             continue;
         }
 
-        let xm_mode = shared
-            .xiaomi_perf_mode
-            .load(std::sync::atomic::Ordering::Relaxed);
-        let xm_power_saving = matches!(xm_mode, 0x0A | 0x02);
-        let lpe_active = prefer_lpe_bg
-            && evaluate_lpe_conditions(
-                lpe_on_battery,
-                lpe_on_saver,
-                lpe_on_dc_saving,
-                lpe_on_below,
-                lpe_threshold,
-                lpe_match_all,
-                on_battery,
-                crate::display::battery_saver_on().unwrap_or(false),
-                xm_power_saving,
-                crate::display::battery_percent(),
-            );
-
         let (core_count, p_core_pids, all_rule_pids) = sweep_core_rules(&core_rules);
         shared.set_core_rule_count(core_count);
 
-        let ignore: HashSet<String> = ignore.iter().map(|name| key_of(name)).collect();
-        let count = sweep_eco_qos(&ignore, &p_core_pids, &all_rule_pids, lpe_active);
-        shared.set_efficiency_count(count);
+        if eco_qos_enabled {
+            let xm_mode = shared
+                .xiaomi_perf_mode
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let xm_power_saving = matches!(xm_mode, 0x0A | 0x02);
+            let lpe_active = prefer_lpe_bg
+                && evaluate_lpe_conditions(
+                    lpe_on_battery,
+                    lpe_on_saver,
+                    lpe_on_dc_saving,
+                    lpe_on_below,
+                    lpe_threshold,
+                    lpe_match_all,
+                    on_battery,
+                    crate::display::battery_saver_on().unwrap_or(false),
+                    xm_power_saving,
+                    crate::display::battery_percent(),
+                );
+
+            let ignore: HashSet<String> = ignore.iter().map(|name| key_of(name)).collect();
+            let count = sweep_eco_qos(&ignore, &p_core_pids, &all_rule_pids, lpe_active);
+            shared.set_efficiency_count(count);
+            eco_active = true;
+        } else {
+            if eco_active {
+                eco_active = false;
+                let restored = clear_eco_qos_only(&all_rule_pids);
+                crate::log::line(&format!(
+                    "efficiency: EcoQoS disabled, restored {restored} process(es)"
+                ));
+            }
+            shared.set_efficiency_count(0);
+        }
 
         if !active {
             active = true;
             crate::log::line(&format!(
-                "efficiency: watching background processes ({})",
+                "efficiency: watching processes ({})",
                 topology_summary()
             ));
         }
@@ -859,6 +876,28 @@ fn sweep_eco_qos(
     } else {
         wanted.len()
     }
+}
+
+/// Restore EcoQoS throttling and background LPE preferences without touching
+/// explicit per-process core rules.
+fn clear_eco_qos_only(all_rule_pids: &HashSet<u32>) -> usize {
+    let all_mask = CpuTopology::detect().all_mask;
+    let mut restored = 0;
+    if let Ok(mut bg) = lpe_bg_bound().lock() {
+        for pid in bg.drain() {
+            if !all_rule_pids.contains(&pid) {
+                restore_core_binding(pid, CoreBindMode::Prefer, all_mask);
+            }
+            restored += 1;
+        }
+    }
+    if let Ok(mut throttled) = THROTTLED.lock() {
+        for pid in throttled.drain(..) {
+            set_throttle(pid, false);
+            restored += 1;
+        }
+    }
+    restored
 }
 
 /// Restore every process this module throttled or core-bound (feature switched

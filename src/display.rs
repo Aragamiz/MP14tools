@@ -84,12 +84,6 @@ pub fn list() -> Vec<Display> {
     displays
 }
 
-/// Current refresh rate of an adapter, in Hz.
-pub fn current_rate(adapter: &str) -> Option<u32> {
-    let (_, _, hz) = current_mode(adapter)?;
-    Some(hz)
-}
-
 /// Refresh rates the adapter offers at `width`×`height`, ascending.
 pub fn frequencies(adapter: &str, width: u32, height: u32) -> Vec<u32> {
     let name = crate::win::wide(adapter);
@@ -135,11 +129,6 @@ pub fn rate_at_most(adapter: &str, width: u32, height: u32, limit: u32) -> Optio
         .find(|rate| **rate <= limit)
         .copied()
         .or_else(|| rates.first().copied())
-}
-
-/// Highest rate the adapter offers at `width`×`height`.
-pub fn highest_rate(adapter: &str, width: u32, height: u32) -> Option<u32> {
-    frequencies(adapter, width, height).into_iter().max()
 }
 
 /// Switch an adapter to `hz` at its current resolution.

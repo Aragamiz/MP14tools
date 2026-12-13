@@ -73,16 +73,18 @@ const TEXT_LINE: f32 = 21.0;
 pub enum Choice {
     First,
     Second,
+    Third,
     /// Timed out, replaced by a newer notice, or the window could not be shown.
     Dismissed,
 }
 
-/// One question: a line of text and one or two buttons.
+/// One question: one or two lines of text and up to three action buttons (plus "忽略").
 #[derive(Clone, Debug)]
 pub struct Notice {
     pub text: String,
     pub first: String,
     pub second: Option<String>,
+    pub third: Option<String>,
 }
 
 impl Notice {
@@ -91,11 +93,17 @@ impl Notice {
             text: text.into(),
             first: first.into(),
             second: None,
+            third: None,
         }
     }
 
     pub fn with_second(mut self, label: impl Into<String>) -> Self {
         self.second = Some(label.into());
+        self
+    }
+
+    pub fn with_third(mut self, label: impl Into<String>) -> Self {
+        self.third = Some(label.into());
         self
     }
 }
@@ -124,6 +132,7 @@ struct Panel {
     /// Clickable areas, in client coordinates.
     first_rect: RECT,
     second_rect: Option<RECT>,
+    third_rect: Option<RECT>,
     /// Always present, whatever the caller configured.
     ignore_rect: RECT,
     /// Milliseconds since the current notice appeared.
@@ -243,7 +252,14 @@ fn button_width(label: &str, scale: f32) -> f32 {
 /// Size and place the window for the notice it currently holds.
 fn layout(panel: &mut Panel) {
     let scale = dpi_scale();
-    let body_width = text_width(&panel.notice.text, scale).min(560.0 * scale);
+    let line_count = panel.notice.text.lines().count().max(1);
+    let body_width = panel
+        .notice
+        .text
+        .lines()
+        .map(|line| text_width(line, scale))
+        .fold(0.0_f32, f32::max)
+        .min(620.0 * scale);
 
     let first_width = button_width(&panel.notice.first, scale);
     let second_width = panel
@@ -252,17 +268,27 @@ fn layout(panel: &mut Panel) {
         .as_ref()
         .map(|label| button_width(label, scale))
         .unwrap_or(0.0);
+    let third_width = panel
+        .notice
+        .third
+        .as_ref()
+        .map(|label| button_width(label, scale))
+        .unwrap_or(0.0);
     let ignore_width = button_width(IGNORE_LABEL, scale);
 
     // The ignore button belongs to every notice, so the row never has fewer than
     // two buttons.
-    let button_count = if second_width > 0.0 { 3 } else { 2 };
+    let button_count =
+        1 + usize::from(second_width > 0.0) + usize::from(third_width > 0.0) + 1;
     let buttons_width = first_width
         + second_width
+        + third_width
         + ignore_width
         + (BUTTON_GAP * scale) * (button_count - 1) as f32;
-    let width = (body_width.max(buttons_width) + PADDING * 2.0).max(280.0 * scale) as i32;
-    let height = (PADDING * 2.0 + TEXT_LINE * scale + 18.0 * scale + BUTTON_HEIGHT * scale) as i32;
+    let text_height = (TEXT_LINE * scale) * line_count as f32
+        + if line_count > 1 { 4.0 * scale } else { 0.0 };
+    let width = (body_width.max(buttons_width) + PADDING * 2.0 * scale).max(300.0 * scale) as i32;
+    let height = (PADDING * 2.0 * scale + text_height + 16.0 * scale + BUTTON_HEIGHT * scale) as i32;
 
     let mut work_area = RECT::default();
     unsafe {
@@ -278,7 +304,7 @@ fn layout(panel: &mut Panel) {
     let y = work_area.bottom - height - (60.0 * scale) as i32;
 
     // Buttons sit centred under the text.
-    let button_y = (PADDING * scale + TEXT_LINE * scale + 18.0 * scale) as i32;
+    let button_y = (PADDING * scale + text_height + 16.0 * scale) as i32;
     let button_height = (BUTTON_HEIGHT * scale) as i32;
     let gap = (BUTTON_GAP * scale) as i32;
     let place = |left: i32, width: f32| RECT {
@@ -295,6 +321,14 @@ fn layout(panel: &mut Panel) {
     panel.second_rect = if second_width > 0.0 {
         let rect = place(left, second_width);
         left += second_width as i32 + gap;
+        Some(rect)
+    } else {
+        None
+    };
+
+    panel.third_rect = if third_width > 0.0 {
+        let rect = place(left, third_width);
+        left += third_width as i32 + gap;
         Some(rect)
     } else {
         None
@@ -410,6 +444,7 @@ fn create() -> Option<Panel> {
             reply: sender,
             first_rect: RECT::default(),
             second_rect: None,
+            third_rect: None,
             ignore_rect: RECT::default(),
             elapsed_ms: 0,
             answered: true,
@@ -474,6 +509,8 @@ unsafe extern "system" fn window_proc(
                     answer(panel, Choice::First);
                 } else if panel.second_rect.map(|rect| inside(rect, x, y)) == Some(true) {
                     answer(panel, Choice::Second);
+                } else if panel.third_rect.map(|rect| inside(rect, x, y)) == Some(true) {
+                    answer(panel, Choice::Third);
                 } else if inside(panel.ignore_rect, x, y) {
                     // Exactly what the timeout would have done.
                     answer(panel, Choice::Dismissed);
@@ -533,18 +570,25 @@ fn paint(window: HWND) {
         let scale = dpi_scale();
         let old = SelectObject(device, HGDIOBJ(panel.font_text.0));
 
+        let line_count = panel.notice.text.lines().count().max(1);
+        let text_height = (TEXT_LINE * scale) * line_count as f32
+            + if line_count > 1 { 4.0 * scale } else { 0.0 };
         let mut text: Vec<u16> = panel.notice.text.encode_utf16().collect();
         let mut text_rect = RECT {
             left: (PADDING * scale) as i32,
             top: (PADDING * scale) as i32,
             right: client.right - (PADDING * scale) as i32,
-            bottom: (PADDING * scale) as i32 + (TEXT_LINE * scale) as i32,
+            bottom: (PADDING * scale + text_height) as i32,
         };
         DrawTextW(
             device,
             &mut text,
             &mut text_rect,
-            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            if line_count > 1 {
+                DT_CENTER | DT_NOPREFIX
+            } else {
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX
+            },
         );
         SelectObject(device, old);
 
@@ -566,6 +610,9 @@ fn paint(window: HWND) {
         SelectObject(device, HGDIOBJ(panel.button.0));
         draw_button(panel.first_rect, &panel.notice.first.clone());
         if let (Some(rect), Some(label)) = (panel.second_rect, panel.notice.second.clone()) {
+            draw_button(rect, &label);
+        }
+        if let (Some(rect), Some(label)) = (panel.third_rect, panel.notice.third.clone()) {
             draw_button(rect, &label);
         }
         draw_button(panel.ignore_rect, IGNORE_LABEL);

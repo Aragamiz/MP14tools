@@ -192,10 +192,12 @@ pub fn wake_shell() {
 /// on their own.
 fn on_power_broadcast(code: u32) {
     match code {
-        PBT_APMPOWERSTATUSCHANGE => crate::power::request(crate::power::Event::PowerSource),
+        PBT_APMPOWERSTATUSCHANGE => {
+            crate::profiles::request(crate::profiles::WakeReason::PowerChange);
+        }
         PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
             crate::display::invalidate();
-            crate::power::request(crate::power::Event::Resume);
+            crate::profiles::request(crate::profiles::WakeReason::Resume);
         }
         _ => {}
     }

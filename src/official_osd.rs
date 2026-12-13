@@ -435,9 +435,30 @@ pub fn status_osd_text(report_hex: &str) -> Option<&'static str> {
     }
 }
 
+/// Official Windows fallback actions for OEM keys that are normally executed by
+/// `OSDUtility.exe` in user space (rather than EC firmware). When `OSDUtility`
+/// is frozen and the user selects "使用官方功能", MP14Tools executes these so
+/// F8 (Projection) and F9 (Settings) keep working.
+pub fn official_fallback_action(report_hex: &str) -> Option<crate::config::Action> {
+    let norm = normalize_hex(report_hex);
+    if norm.starts_with("0101") {
+        Some(crate::config::Action {
+            launch: Some("DisplaySwitch.exe".to_string()),
+            ..Default::default()
+        })
+    } else if norm.starts_with("011B") {
+        Some(crate::config::Action {
+            launch: Some("ms-settings:".to_string()),
+            ..Default::default()
+        })
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::status_osd_text;
+    use super::{official_fallback_action, status_osd_text};
 
     #[test]
     fn decodes_official_xiaomi_hid_status_reports() {
@@ -462,5 +483,18 @@ mod tests {
         assert_eq!(status_osd_text("01-01-00-00"), Some("屏幕投影 (F8)"));
         assert_eq!(status_osd_text("01-1B-00-00"), Some("系统设置 (F9)"));
         assert_eq!(status_osd_text("01-24-01-00"), None);
+    }
+
+    #[test]
+    fn provides_official_fallback_for_f8_and_f9() {
+        assert_eq!(
+            official_fallback_action("01-01-00-00").and_then(|a| a.launch),
+            Some("DisplaySwitch.exe".to_string())
+        );
+        assert_eq!(
+            official_fallback_action("01-1B-00-00").and_then(|a| a.launch),
+            Some("ms-settings:".to_string())
+        );
+        assert!(official_fallback_action("01-07-01-00").is_none());
     }
 }
