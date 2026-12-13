@@ -13,8 +13,9 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
     FillRect, InvalidateRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE,
-    DT_VCENTER, FF_DONTCARE, FW_NORMAL, HGDIOBJ, OUT_DEFAULT_PRECIS, TRANSPARENT,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CALCRECT, DT_CENTER, DT_NOPREFIX,
+    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, FW_NORMAL, HGDIOBJ, OUT_DEFAULT_PRECIS,
+    TRANSPARENT,
 };
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -88,12 +89,22 @@ pub fn show(text: &str, duration_ms: u32) {
     };
 
     let scale = dpi_scale();
-    let units: f32 = text
-        .chars()
-        .map(|character| if character.is_ascii() { 1.0 } else { 2.0 })
-        .sum();
-    let width = ((units * 8.5 + 56.0) * scale).clamp(220.0 * scale, 620.0 * scale) as i32;
-    let height = (52.0 * scale) as i32;
+    let line_count = text.lines().count().max(1);
+    let max_units: f32 = text
+        .lines()
+        .map(|line| {
+            line.chars()
+                .map(|character| if character.is_ascii() { 1.0 } else { 2.0 })
+                .sum::<f32>()
+        })
+        .fold(0.0, f32::max);
+    let min_width = if line_count > 1 { 240.0 } else { 220.0 } * scale;
+    let width = ((max_units * 8.5 + 56.0) * scale).clamp(min_width, 620.0 * scale) as i32;
+    let height = if line_count > 1 {
+        ((24.0 + line_count as f32 * 22.0) * scale) as i32
+    } else {
+        (52.0 * scale) as i32
+    };
 
     let mut work_area = RECT::default();
     unsafe {
@@ -249,13 +260,37 @@ unsafe fn paint(window: HWND) {
 
             let previous = SelectObject(device, HGDIOBJ(osd.font.0));
             let mut text: Vec<u16> = osd.text.encode_utf16().collect();
-            let mut bounds = client;
-            DrawTextW(
-                device,
-                &mut text,
-                &mut bounds,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
+            if osd.text.contains('\n') {
+                let mut measure = client;
+                let text_h = DrawTextW(
+                    device,
+                    &mut text,
+                    &mut measure,
+                    DT_CENTER | DT_NOPREFIX | DT_WORDBREAK | DT_CALCRECT,
+                );
+                let client_h = client.bottom - client.top;
+                let top_pad = ((client_h - text_h) / 2).max(0);
+                let mut bounds = RECT {
+                    left: client.left + 8,
+                    top: client.top + top_pad,
+                    right: client.right - 8,
+                    bottom: client.bottom,
+                };
+                DrawTextW(
+                    device,
+                    &mut text,
+                    &mut bounds,
+                    DT_CENTER | DT_NOPREFIX | DT_WORDBREAK,
+                );
+            } else {
+                let mut bounds = client;
+                DrawTextW(
+                    device,
+                    &mut text,
+                    &mut bounds,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
             SelectObject(device, previous);
         }
     }

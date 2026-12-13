@@ -93,7 +93,7 @@ pub fn describe(action: &Action) -> String {
 
     match action.target.as_deref() {
         Some(target) => parts.push(catalog::label_of(target)),
-        None => return "未设置".to_string(),
+        None => return "使用官方功能".to_string(),
     }
 
     parts.join(" + ")
@@ -188,17 +188,23 @@ fn launch_program(target: &str, args: &str) -> Result<(), String> {
 }
 
 fn short_launch_label(cmd: &str) -> String {
-    if let Some(rest) = cmd
+    let trimmed = cmd.trim();
+    if let Some(rest) = trimmed
         .strip_prefix("shell:AppsFolder\\")
-        .or_else(|| cmd.strip_prefix("shell:appsfolder\\"))
+        .or_else(|| trimmed.strip_prefix("shell:appsfolder\\"))
     {
-        return rest.split('!').next().unwrap_or(rest).to_string();
+        let before_bang = rest.split('!').next().unwrap_or(rest);
+        return Path::new(before_bang)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| before_bang.to_string());
     }
-    Path::new(cmd)
+    Path::new(trimmed)
         .file_name()
         .and_then(|n| n.to_str())
         .map(str::to_string)
-        .unwrap_or_else(|| cmd.to_string())
+        .unwrap_or_else(|| trimmed.to_string())
 }
 
 /// Enumerate installed Start-menu / UWP apps as `(DisplayName, "shell:AppsFolder\\<AppID>")`.

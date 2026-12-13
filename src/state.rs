@@ -330,7 +330,7 @@ pub fn dispatch(shared: &Arc<Shared>, action: &Action, label: &str) {
                 .map(|config| config.osd.enabled)
                 .unwrap_or(false)
             {
-                shared.queue_osd(summary);
+                shared.queue_osd(format!("{label}\n{sent}"));
             }
         }
         Err(error) => {

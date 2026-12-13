@@ -542,6 +542,19 @@ impl SettingsApp {
             let left_w = (available_w * 0.36).clamp(185.0, 250.0);
             let right_w = (available_w - left_w - 14.0).max(260.0);
 
+            ui.horizontal(|ui| {
+                if ui.button("全部设为使用官方功能").clicked() {
+                    for key in &mut self.working.oem_keys {
+                        key.action.target = None;
+                        key.action.modifiers.clear();
+                        key.action.launch = None;
+                        key.action.launch_args = None;
+                    }
+                    changed = true;
+                }
+            });
+            ui.add_space(6.0);
+
             ui.horizontal_top(|ui| {
                 // Left column: selectable OEM key list
                 ui.allocate_ui_with_layout(
@@ -632,7 +645,7 @@ impl SettingsApp {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(egui::RichText::new("动作类型").strong());
                                 ui.add_space(6.0);
-                                if ui.radio_value(&mut mode, 0, "不触发（仅状态 OSD）").clicked() {
+                                if ui.radio_value(&mut mode, 0, "使用官方功能").clicked() {
                                     key.action.target = None;
                                     key.action.modifiers.clear();
                                     key.action.launch = None;
@@ -662,7 +675,7 @@ impl SettingsApp {
                                 0 => {
                                     hint(
                                         ui,
-                                        "未绑定自定义动作；冻结官方 OSD 后，状态键会自动显示内置状态 OSD。",
+                                        "当前使用官方原厂功能；冻结官方 OSD 后，状态键会自动显示内置状态 OSD。",
                                     );
                                 }
                                 1 => {

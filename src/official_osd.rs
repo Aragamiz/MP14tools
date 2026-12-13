@@ -391,37 +391,37 @@ fn shell_runas(exe: &str, params: &str) -> Result<(), String> {
 pub fn status_osd_text(report_hex: &str) -> Option<&'static str> {
     let norm = normalize_hex(report_hex);
     if norm.starts_with("010701") {
-        Some("Fn 锁定  已开启")
+        Some("Fn 锁定\n已开启")
     } else if norm.starts_with("010700") {
-        Some("Fn 锁定  已关闭")
+        Some("Fn 锁定\n已关闭")
     } else if norm.starts_with("010901") {
-        Some("大写锁定  已开启")
+        Some("大写锁定\n已开启")
     } else if norm.starts_with("010900") {
-        Some("大写锁定  已关闭")
+        Some("大写锁定\n已关闭")
     } else if norm.starts_with("012100") {
-        Some("麦克风  已静音")
+        Some("麦克风\n已静音")
     } else if norm.starts_with("012101") {
-        Some("麦克风  已开启")
+        Some("麦克风\n已开启")
     } else if norm.starts_with("010500") {
-        Some("键盘背光  关闭")
+        Some("键盘背光\n关闭")
     } else if norm.starts_with("010505") {
-        Some("键盘背光  低")
+        Some("键盘背光\n低")
     } else if norm.starts_with("01050A") {
-        Some("键盘背光  高")
+        Some("键盘背光\n高")
     } else if norm.starts_with("010580") {
-        Some("键盘背光  自动")
+        Some("键盘背光\n自动")
     } else if norm.starts_with("01160A") {
-        Some("性能模式  续航省电")
+        Some("性能模式\n续航省电")
     } else if norm.starts_with("011602") {
-        Some("性能模式  静谧")
+        Some("性能模式\n静谧")
     } else if norm.starts_with("011609") {
-        Some("性能模式  智能")
+        Some("性能模式\n智能")
     } else if norm.starts_with("011603") {
-        Some("性能模式  极速")
+        Some("性能模式\n极速")
     } else if norm.starts_with("011604") {
-        Some("性能模式  狂暴")
+        Some("性能模式\n狂暴")
     } else if norm.starts_with("012801") {
-        Some("性能模式切换 (Fn+K)")
+        Some("性能模式\n切换中...")
     } else if norm.starts_with("012501") {
         Some("小米电脑管家")
     } else if norm.starts_with("012301") {
@@ -429,7 +429,7 @@ pub fn status_osd_text(report_hex: &str) -> Option<&'static str> {
     } else if norm.starts_with("0101") {
         Some("屏幕投影 (F8)")
     } else if norm.starts_with("011B") {
-        Some("系统设置 (F10)")
+        Some("系统设置 (F9)")
     } else {
         None
     }
@@ -441,26 +441,26 @@ mod tests {
 
     #[test]
     fn decodes_official_xiaomi_hid_status_reports() {
-        assert_eq!(status_osd_text("01-07-01-00"), Some("Fn 锁定  已开启"));
-        assert_eq!(status_osd_text("01-07-00-00"), Some("Fn 锁定  已关闭"));
-        assert_eq!(status_osd_text("01-09-01-00"), Some("大写锁定  已开启"));
-        assert_eq!(status_osd_text("01-09-00-00"), Some("大写锁定  已关闭"));
-        assert_eq!(status_osd_text("01-21-00-00"), Some("麦克风  已静音"));
-        assert_eq!(status_osd_text("01-21-01-00"), Some("麦克风  已开启"));
-        assert_eq!(status_osd_text("01-05-00-00"), Some("键盘背光  关闭"));
-        assert_eq!(status_osd_text("01-05-05-00"), Some("键盘背光  低"));
-        assert_eq!(status_osd_text("01-05-0A-00"), Some("键盘背光  高"));
-        assert_eq!(status_osd_text("01-05-80-00"), Some("键盘背光  自动"));
-        assert_eq!(status_osd_text("01-16-0A-00"), Some("性能模式  续航省电"));
-        assert_eq!(status_osd_text("01-16-02-00"), Some("性能模式  静谧"));
-        assert_eq!(status_osd_text("01-16-09-00"), Some("性能模式  智能"));
-        assert_eq!(status_osd_text("01-16-03-00"), Some("性能模式  极速"));
-        assert_eq!(status_osd_text("01-16-04-00"), Some("性能模式  狂暴"));
-        assert_eq!(status_osd_text("01-28-01"), Some("性能模式切换 (Fn+K)"));
+        assert_eq!(status_osd_text("01-07-01-00"), Some("Fn 锁定\n已开启"));
+        assert_eq!(status_osd_text("01-07-00-00"), Some("Fn 锁定\n已关闭"));
+        assert_eq!(status_osd_text("01-09-01-00"), Some("大写锁定\n已开启"));
+        assert_eq!(status_osd_text("01-09-00-00"), Some("大写锁定\n已关闭"));
+        assert_eq!(status_osd_text("01-21-00-00"), Some("麦克风\n已静音"));
+        assert_eq!(status_osd_text("01-21-01-00"), Some("麦克风\n已开启"));
+        assert_eq!(status_osd_text("01-05-00-00"), Some("键盘背光\n关闭"));
+        assert_eq!(status_osd_text("01-05-05-00"), Some("键盘背光\n低"));
+        assert_eq!(status_osd_text("01-05-0A-00"), Some("键盘背光\n高"));
+        assert_eq!(status_osd_text("01-05-80-00"), Some("键盘背光\n自动"));
+        assert_eq!(status_osd_text("01-16-0A-00"), Some("性能模式\n续航省电"));
+        assert_eq!(status_osd_text("01-16-02-00"), Some("性能模式\n静谧"));
+        assert_eq!(status_osd_text("01-16-09-00"), Some("性能模式\n智能"));
+        assert_eq!(status_osd_text("01-16-03-00"), Some("性能模式\n极速"));
+        assert_eq!(status_osd_text("01-16-04-00"), Some("性能模式\n狂暴"));
+        assert_eq!(status_osd_text("01-28-01"), Some("性能模式\n切换中..."));
         assert_eq!(status_osd_text("01-25-01-00"), Some("小米电脑管家"));
         assert_eq!(status_osd_text("01-23-01-00"), Some("小爱同学 (F7)"));
         assert_eq!(status_osd_text("01-01-00-00"), Some("屏幕投影 (F8)"));
-        assert_eq!(status_osd_text("01-1B-00-00"), Some("系统设置 (F10)"));
+        assert_eq!(status_osd_text("01-1B-00-00"), Some("系统设置 (F9)"));
         assert_eq!(status_osd_text("01-24-01-00"), None);
     }
 }
