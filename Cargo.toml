@@ -1,6 +1,6 @@
 [package]
 name = "mp14tools"
-version = "0.9.1"
+version = "0.9.2"
 edition = "2021"
 description = "MP14Tools - lightweight touchpad deep-press and OEM key remapper"
 
@@ -17,6 +17,7 @@ windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",                 # EnumDisplaySettings / ChangeDisplaySettingsEx
+    "Win32_Networking_WinHttp",           # GitHub Releases update check (system proxy aware)
     "Win32_Security",
     "Win32_Storage_FileSystem",           # CreateFileW on the HID collection
     "Win32_System_Com",

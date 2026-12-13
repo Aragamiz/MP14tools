@@ -10,11 +10,11 @@
 
 触摸板重按映射 & 震动力度调校 · 官方 `OSDUtility` 冻结接管 & 双行状态 OSD · OEM 热键重映射（按键 / EXE / UWP）· 内屏智能显示切换（直切 / 交互通知）· Windows 11 EcoQoS & 混合核（P / E / LPE）单独调度
 
-[**版本发布 (Releases)**](https://github.com/Aragamiz/MP14tools/releases) · [**v0.9.1 更新日志**](./docs/releases/v0.9.1.md) · [**编译报告**](./docs/BUILD-REPORT.md) · [**问题反馈 (Issues)**](https://github.com/Aragamiz/MP14tools/issues)
+[**版本发布 (Releases)**](https://github.com/Aragamiz/MP14tools/releases) · [**v0.9.2 更新日志**](./docs/releases/v0.9.2.md) · [**编译报告**](./docs/BUILD-REPORT.md) · [**问题反馈 (Issues)**](https://github.com/Aragamiz/MP14tools/issues)
 
 <p>
   <a href="https://github.com/Aragamiz/MP14tools/releases"><img src="https://img.shields.io/github/v/release/Aragamiz/MP14tools?style=flat-square&color=3186ff&label=Release" alt="Latest Release" /></a>
-  <img src="https://img.shields.io/badge/Version-0.9.1-0f172a?style=flat-square" alt="Version 0.9.1" />
+  <img src="https://img.shields.io/badge/Version-0.9.2-0f172a?style=flat-square" alt="Version 0.9.2" />
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20x64-1e293b?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/Stack-Rust%20%2B%20egui%20%2B%20Win32-334155?style=flat-square" alt="Tech Stack" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-2563eb?style=flat-square" alt="License: GPL-3.0" /></a>
@@ -55,6 +55,7 @@
 | **省电** | 「进程效率模式与核心调度」：EcoQoS 后台降频、多条件后台 LPE 优先、忽略列表、针对个别耗电后台或游戏的 P/E/LPE 单独核心调度（含 CPU 排序应用选择器） | 普通权限 |
 | **日志** | 可选控制台实时输出窗口、日志目录选择（即时生效）与配置文件目录快捷跳转 | 普通权限 |
 | **通用** | 开机自启（`HKCU\...\Run`）、托盘图标开关、OSD 启用与停留时长（`1–20s` + 1 秒淡出） | 普通权限 |
+| **关于** | 版本与拓扑信息、GitHub 仓库直达链接、WinHTTP 一键检查 GitHub Releases 更新 | 普通权限 |
 
 ### 2. 参考机型默认 OEM 热键与内置状态 OSD（Xiaomi Book Pro 14 2026）
 

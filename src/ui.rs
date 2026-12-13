@@ -39,6 +39,7 @@ enum Tab {
     Power,
     Log,
     General,
+    About,
 }
 
 pub struct SettingsApp {
@@ -64,6 +65,8 @@ pub struct SettingsApp {
     apps_windowed_only: bool,
     app_picker_open: bool,
     apps_rx: Option<std::sync::mpsc::Receiver<Vec<crate::efficiency::RunningApp>>>,
+    update_rx: Option<std::sync::mpsc::Receiver<Result<crate::updater::ReleaseInfo, String>>>,
+    update_result: Option<Result<crate::updater::ReleaseInfo, String>>,
 }
 
 impl SettingsApp {
@@ -105,6 +108,8 @@ impl SettingsApp {
             apps_windowed_only: true,
             app_picker_open: false,
             apps_rx: None,
+            update_rx: None,
+            update_result: None,
         }
     }
 
@@ -250,6 +255,7 @@ impl SettingsApp {
             (Tab::Power, "省电"),
             (Tab::Log, "日志"),
             (Tab::General, "通用"),
+            (Tab::About, "关于"),
         ] {
             if nav_item(ui, self.tab == tab, label).clicked() {
                 self.tab = tab;
@@ -1685,6 +1691,133 @@ impl SettingsApp {
             self.apply_autostart(enabled);
         }
     }
+
+    fn start_update_check(&mut self) {
+        if self.update_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_rx = Some(rx);
+        self.update_result = None;
+        let wake = self.shared.clone();
+        std::thread::spawn(move || {
+            let res = crate::updater::check_latest(env!("CARGO_PKG_VERSION"));
+            let _ = tx.send(res);
+            wake.wake_ui();
+        });
+    }
+
+    fn about_tab(&mut self, ui: &mut egui::Ui) {
+        if let Some(rx) = &self.update_rx {
+            if let Ok(result) = rx.try_recv() {
+                self.update_result = Some(result);
+                self.update_rx = None;
+            }
+        }
+
+        page_header(
+            ui,
+            "关于 MP14Tools",
+            "为 Xiaomi Book Pro 14 2026 定制的轻量单进程硬件接管与省电调度工具。",
+        );
+
+        card(ui, Some("软件信息与开源地址"), |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("当前版本").strong());
+                ui.label(concat!("v", env!("CARGO_PKG_VERSION")));
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("核心拓扑").strong());
+                ui.label(crate::efficiency::topology_summary());
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("GitHub 仓库").strong());
+                if ui.link(crate::updater::REPO_URL).clicked() {
+                    crate::updater::open_url(crate::updater::REPO_URL);
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("打开 GitHub 主页").clicked() {
+                    crate::updater::open_url(crate::updater::REPO_URL);
+                }
+                if ui.button("打开 Releases 发布页").clicked() {
+                    crate::updater::open_url(crate::updater::RELEASES_URL);
+                }
+            });
+        });
+        ui.add_space(CARD_GAP);
+
+        card(ui, Some("检查更新（GitHub Releases）"), |ui| {
+            let checking = self.update_rx.is_some();
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !checking,
+                        egui::Button::new(if checking {
+                            "正在检查更新..."
+                        } else {
+                            "立即检查更新"
+                        }),
+                    )
+                    .clicked()
+                {
+                    self.start_update_check();
+                }
+                hint(ui, "通过系统 WinHTTP 联网检查（自动遵循系统代理，不上传任何本地数据）。");
+            });
+
+            if let Some(result) = &self.update_result {
+                ui.add_space(8.0);
+                match result {
+                    Ok(info) => {
+                        if info.is_newer {
+                            status_row(
+                                ui,
+                                &format!(
+                                    "发现新版本 {}（发布日期：{}）",
+                                    info.tag_name, info.published_at
+                                ),
+                                false,
+                            );
+                            ui.add_space(6.0);
+                            if ui.button("前往 GitHub 下载新版本").clicked() {
+                                crate::updater::open_url(&info.html_url);
+                            }
+                        } else {
+                            status_row(
+                                ui,
+                                &format!("当前已是最新版本（线上最新：{}）", info.tag_name),
+                                true,
+                            );
+                        }
+                        if !info.body.trim().is_empty() {
+                            ui.add_space(6.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("update-release-notes")
+                                .max_height(150.0)
+                                .show(ui, |ui| {
+                                    ui.label(egui::RichText::new(info.body.trim()).size(12.0));
+                                });
+                        }
+                    }
+                    Err(err) => {
+                        hint_warn(ui, &format!("检查更新失败：{err}"));
+                    }
+                }
+            }
+        });
+        ui.add_space(CARD_GAP);
+
+        card(ui, Some("开源许可与致谢"), |ui| {
+            ui.label("本程序基于 GNU GPL-3.0 协议开源发布。");
+            ui.add_space(4.0);
+            hint(
+                ui,
+                "上游致谢：衍生自 leehyukshuai/Meow-Box；省电与显示切换思路受 YingQiu0871/MP14tools 启发并重写。",
+            );
+        });
+    }
 }
 
 impl eframe::App for SettingsApp {
@@ -1725,6 +1858,7 @@ impl eframe::App for SettingsApp {
                 Tab::Power => self.power_tab(ui),
                 Tab::Log => self.log_tab(ui),
                 Tab::General => self.general_tab(ui),
+                Tab::About => self.about_tab(ui),
             });
         });
 

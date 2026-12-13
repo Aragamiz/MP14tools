@@ -28,6 +28,7 @@ mod state;
 mod touchpad;
 mod tray;
 mod ui;
+mod updater;
 mod win;
 
 use std::sync::Arc;
