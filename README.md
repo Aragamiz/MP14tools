@@ -8,13 +8,13 @@
 
 **简体中文（当前）** | [English](./docs/README.en.md)
 
-触摸板重按映射 & 震动力度调校 · 官方 `OSDUtility` 冻结接管 & 双行状态 OSD · OEM 热键重映射（按键 / EXE / UWP）· 内屏智能显示切换（直切 / 交互通知）· Windows 11 EcoQoS & 混合核（P / E / LPE）单独调度
+触摸板重按映射 & 震动力度调校 · 官方 `OSDUtility` 冻结接管 & 双行状态 OSD · OEM 热键重映射（按键 / EXE / 脚本 / 色域）· 独立「色域」切换（HDR 下禁用）· 内屏智能显示切换 · Windows 11 EcoQoS & 混合核调度 · 内置 `NTAG5332` NFC 标签读写与备份恢复
 
-[**版本发布 (Releases)**](https://github.com/Aragamiz/MP14tools/releases) · [**v0.9.2 更新日志**](./docs/releases/v0.9.2.md) · [**编译报告**](./docs/BUILD-REPORT.md) · [**问题反馈 (Issues)**](https://github.com/Aragamiz/MP14tools/issues)
+[**版本发布 (Releases)**](https://github.com/Aragamiz/MP14tools/releases) · [**v0.9.5 更新日志**](./docs/releases/v0.9.5.md) · [**编译报告**](./docs/BUILD-REPORT.md) · [**问题反馈 (Issues)**](https://github.com/Aragamiz/MP14tools/issues)
 
 <p>
   <a href="https://github.com/Aragamiz/MP14tools/releases"><img src="https://img.shields.io/github/v/release/Aragamiz/MP14tools?style=flat-square&color=3186ff&label=Release" alt="Latest Release" /></a>
-  <img src="https://img.shields.io/badge/Version-0.9.2-0f172a?style=flat-square" alt="Version 0.9.2" />
+  <img src="https://img.shields.io/badge/Version-0.9.5-0f172a?style=flat-square" alt="Version 0.9.5" />
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20x64-1e293b?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/Stack-Rust%20%2B%20egui%20%2B%20Win32-334155?style=flat-square" alt="Tech Stack" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-2563eb?style=flat-square" alt="License: GPL-3.0" /></a>
@@ -39,6 +39,8 @@
   - 自动将不在前台的有窗口进程压入 Windows 11 **效率模式（EcoQoS）**，切回前台秒级恢复（支持单独开关与忽略列表）；
   - 支持多条件共存的 **强制后台优先 LPE 核**（`电池供电时` / `节电模式开启时` / `拔电+省电双模式` / `电量低于阈值时`，支持 OR/AND 组合）；
   - **单独核心调度（针对个别耗电后台或游戏进行单独调度）**：基于 `GetSystemCpuSetInformation` + LLC 域精准识别 Panther Lake `P / E / LPE` 核心拓扑，支持 `CpuSets` 软优先与 `AffinityMask` 硬绑定、递归子进程树控制、P 核规则自动豁免 EcoQoS，并附带**按实时 CPU 使用率排序的可搜索应用选择器弹窗**。
+- **独立「色域」菜单与硬件 3D LUT + ICC 切换（HDR 下自动失效）**：参考小米电脑管家 `color_style.data` 预设（`专业原色 P3` / `sRGB` / `影视 P3-D65` / `Native 原生` / `电子书` / `编程`），免权限通过 Intel IGCL `ControlLib.dll` 与 Windows WCS/ICC 协同生效；支持绑定至 **Fn/OEM 热键**、**触摸板重按**或**全局组合键**并在切换时弹出 OSD 横幅；HDR 开启时自动锁定禁用。
+- **内置 NFC 标签读写与原厂备份恢复（`NTAG5332`）**：免管理员直连 `\\.\SPBNFC01`，严格锁死用户区（`0x0000..=0x01FE`，2044 字节）避免误写配置/锁定位；支持读取当前 NDEF 与小米 Protobuf 外部记录预览、写入自定义 NDEF 文本/URI、备份原厂 `.bin`、导入 `.bin` 写回以及一键恢复首次原厂备份（每次写入前自动备份并逐块回读校验）。
 - **单进程极简原生架构**：纯 Rust + `eframe`/`egui` + `windows-rs` 编写，编译为约 `5–6 MB` 的单文件 `mp14tools.exe`，无外部运行时依赖；支持 Windows 11 DWM 圆角与浅/深色主题自适应、托盘运行、`config.json` 热重载（外部修改不覆盖）以及可选实时日志控制台。
 
 ---
@@ -52,7 +54,9 @@
 | **触摸板** | 实时压力读数监视、两级按压阈值调整、重按输出映射、轻触/重按震动力度（`0–128`） | 普通权限 |
 | **OEM 按键** | 官方 `OSDUtility.exe` 冻结/恢复/一次性计划任务授权、WMI 实时抓包、左右分栏按键编辑（官方功能 / 键鼠组合 / EXE & UWP 启动） | 仅注册静默自动冻结计划任务时弹一次 UAC |
 | **显示** | 统一「自动显示调节」（插电 / 电池 / 节电三档，直切 OSD 或弹出 60/120Hz+HDR 通知）与「当前显示器」（内屏可控、外屏仅提示状态） | 普通权限 |
+| **色域** | 面板色域切换（专业原色 P3 / sRGB / P3-D65 / Native / 电子书 / 编程）、循环序列、全局组合键及 HDR 自动锁定保护 | 普通权限 |
 | **省电** | 「进程效率模式与核心调度」：EcoQoS 后台降频、多条件后台 LPE 优先、忽略列表、针对个别耗电后台或游戏的 P/E/LPE 单独核心调度（含 CPU 排序应用选择器） | 普通权限 |
+| **NFC 标签** | 内置 `NTAG5332` 标签读取、备份原厂（`.bin`）、写入自定义 NDEF（文本 / 网址）、恢复 `.bin` 与一键恢复原厂 | 普通权限 |
 | **日志** | 可选控制台实时输出窗口、日志目录选择（即时生效）与配置文件目录快捷跳转 | 普通权限 |
 | **通用** | 开机自启（`HKCU\...\Run`）、托盘图标开关、OSD 启用与停留时长（`1–20s` + 1 秒淡出） | 普通权限 |
 | **关于** | 版本与拓扑信息、GitHub 仓库直达链接、WinHTTP 一键检查 GitHub Releases 更新 | 普通权限 |

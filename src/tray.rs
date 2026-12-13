@@ -13,6 +13,10 @@ use std::sync::{Arc, OnceLock};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    MOD_SHIFT, MOD_WIN,
+};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
@@ -22,11 +26,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, TrackPopupMenu, TranslateMessage, MF_CHECKED,
     MF_SEPARATOR, MF_STRING, PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC,
     PBT_APMRESUMESUSPEND, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST,
+    WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 
-use crate::state::{Shared, WM_MP14_NOTICE, WM_MP14_OSD};
+use crate::config::GamutAction;
+use crate::state::{Shared, WM_MP14_HOTKEY_SYNC, WM_MP14_NOTICE, WM_MP14_OSD};
 
 /// Message the shell sends for clicks on our icon.
 const TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -36,6 +41,7 @@ const COMMAND_PAUSE: usize = 2;
 const COMMAND_AUTOSTART: usize = 3;
 const COMMAND_CONSOLE: usize = 4;
 const COMMAND_EXIT: usize = 5;
+const HOTKEY_GAMUT_ID: i32 = 1001;
 
 static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
 /// Whether the shell currently knows about our icon.
@@ -97,6 +103,7 @@ unsafe fn run() {
         {
             add_icon(window);
         }
+        sync_gamut_hotkey(window, shared);
     }
 
     crate::log::line("tray: shell window ready");
@@ -138,6 +145,26 @@ unsafe extern "system" fn window_proc(
             crate::notice::serve();
             LRESULT(0)
         }
+        WM_MP14_HOTKEY_SYNC => {
+            if let Some(shared) = SHARED.get() {
+                sync_gamut_hotkey(window, shared);
+            }
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            if wparam.0 == HOTKEY_GAMUT_ID as usize {
+                if let Some(shared) = SHARED.get() {
+                    if !shared.is_paused() {
+                        let _ = crate::state::execute_gamut_action(
+                            shared,
+                            GamutAction::Cycle,
+                            "全局快捷键切换色域",
+                        );
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_POWERBROADCAST => {
             on_power_broadcast(wparam.0 as u32);
             // FALSE on purpose: answering TRUE for PBT_APMRESUMEAUTOMATIC would
@@ -145,6 +172,7 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = UnregisterHotKey(Some(window), HOTKEY_GAMUT_ID);
             crate::osd::dispose();
             crate::notice::dispose();
             LRESULT(0)
@@ -378,6 +406,9 @@ pub fn apply_visibility(shared: &Arc<Shared>) {
         return;
     }
     let window = HWND(raw as *mut core::ffi::c_void);
+    unsafe {
+        let _ = PostMessageW(Some(window), WM_MP14_HOTKEY_SYNC, WPARAM(0), LPARAM(0));
+    }
     let visible = shared
         .config
         .read()
@@ -396,6 +427,60 @@ pub fn apply_visibility(shared: &Arc<Shared>) {
         } else {
             remove_icon(window);
         }
+    }
+}
+
+unsafe fn sync_gamut_hotkey(window: HWND, shared: &Arc<Shared>) {
+    let _ = UnregisterHotKey(Some(window), HOTKEY_GAMUT_ID);
+    let Ok(cfg) = shared.config.read() else {
+        return;
+    };
+    if !cfg.gamut.hotkey_enabled {
+        return;
+    }
+    let Some(opt) = crate::catalog::find_key(&cfg.gamut.hotkey_target) else {
+        crate::log::line(&format!(
+            "hotkey: unknown key id '{}'",
+            cfg.gamut.hotkey_target
+        ));
+        return;
+    };
+
+    let mut mods = MOD_NOREPEAT;
+    for m in &cfg.gamut.hotkey_modifiers {
+        if m.eq_ignore_ascii_case("Ctrl") {
+            mods |= MOD_CONTROL;
+        } else if m.eq_ignore_ascii_case("Alt") {
+            mods |= MOD_ALT;
+        } else if m.eq_ignore_ascii_case("Shift") {
+            mods |= MOD_SHIFT;
+        } else if m.eq_ignore_ascii_case("Win") {
+            mods |= MOD_WIN;
+        }
+    }
+
+    if mods == MOD_NOREPEAT {
+        // Avoid grabbing a bare unmodified letter globally unless user explicitly added a modifier.
+        crate::log::line("hotkey: skipped global gamut hotkey without modifiers");
+        return;
+    }
+
+    match RegisterHotKey(
+        Some(window),
+        HOTKEY_GAMUT_ID,
+        HOT_KEY_MODIFIERS(mods.0),
+        u32::from(opt.virtual_key),
+    ) {
+        Ok(()) => crate::log::line(&format!(
+            "hotkey: registered gamut cycle ({} + {})",
+            cfg.gamut.hotkey_modifiers.join("+"),
+            cfg.gamut.hotkey_target
+        )),
+        Err(e) => crate::log::line(&format!(
+            "hotkey: failed to register ({} + {}): {e}",
+            cfg.gamut.hotkey_modifiers.join("+"),
+            cfg.gamut.hotkey_target
+        )),
     }
 }
 

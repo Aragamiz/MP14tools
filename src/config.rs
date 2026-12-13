@@ -8,6 +8,117 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
+/// Available display color gamut / calibration presets.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GamutMode {
+    #[default]
+    ProP3,
+    Srgb,
+    CinemaP3,
+    Native,
+    Ebook,
+    Coding,
+}
+
+impl GamutMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            GamutMode::ProP3 => "专业原色 (P3 校准)",
+            GamutMode::Srgb => "网页/办公 (sRGB)",
+            GamutMode::CinemaP3 => "影视 (P3-D65)",
+            GamutMode::Native => "鲜艳 (Native 原生)",
+            GamutMode::Ebook => "电子书模式",
+            GamutMode::Coding => "编程模式",
+        }
+    }
+
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            GamutMode::ProP3 => "P3 校准 · 推荐日常色彩",
+            GamutMode::Srgb => "sRGB-D65 · 网页/办公标准色域",
+            GamutMode::CinemaP3 => "DCI-P3 D65 · 影视观影",
+            GamutMode::Native => "广色域原生直出 · 无 LUT 裁切",
+            GamutMode::Ebook => "仿纸质护眼黑白灰阶",
+            GamutMode::Coding => "代码阅读低蓝光调校",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            GamutMode::ProP3 => "对应电脑管家「专业原色（推荐）」，加载 P3_Cali.m3d 与 D65P3 ICC",
+            GamutMode::Srgb => "对应电脑管家「网页/办公（sRGB-D65）」，加载 SRGB_Cali.m3d 与 sRGB ICC",
+            GamutMode::CinemaP3 => "对应电脑管家「影视（P3-D65）」，加载 D65_P3_Cali.m3d 与 D65P3 ICC",
+            GamutMode::Native => "对应电脑管家「鲜艳（Native）」，重置硬件 3D LUT 为原生直出",
+            GamutMode::Ebook => "对应电脑管家「电子书模式」，加载面板专属 EBOOK_*.m3d",
+            GamutMode::Coding => "对应电脑管家「编程模式」，加载 Coding.m3d",
+        }
+    }
+}
+
+/// Internal gamut command that can be bound to OEM keys, touchpad presses, or hotkeys.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(tag = "op", content = "mode", rename_all = "snake_case")]
+pub enum GamutAction {
+    Cycle,
+    Set(GamutMode),
+}
+
+impl Default for GamutAction {
+    fn default() -> Self {
+        Self::Cycle
+    }
+}
+
+/// Color gamut configuration & global hotkey settings.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct GamutConfig {
+    /// Last active gamut mode applied by MP14Tools.
+    pub current_mode: GamutMode,
+    /// Ordered modes stepped through when `GamutAction::Cycle` or the global hotkey fires.
+    pub cycle_modes: Vec<GamutMode>,
+    /// Enable the global keyboard shortcut for cycling color gamut (`WM_HOTKEY`).
+    pub hotkey_enabled: bool,
+    /// Modifier names from [`crate::catalog::MODIFIERS`] (e.g. `["Ctrl", "Alt"]`).
+    pub hotkey_modifiers: Vec<String>,
+    /// Target key id from [`crate::catalog::key_options`] (e.g. `"KeyG"`).
+    pub hotkey_target: String,
+}
+
+impl Default for GamutConfig {
+    fn default() -> Self {
+        Self {
+            current_mode: GamutMode::ProP3,
+            cycle_modes: vec![
+                GamutMode::ProP3,
+                GamutMode::Srgb,
+                GamutMode::CinemaP3,
+                GamutMode::Native,
+            ],
+            hotkey_enabled: false,
+            hotkey_modifiers: vec!["Ctrl".to_string(), "Alt".to_string()],
+            hotkey_target: "KeyG".to_string(),
+        }
+    }
+}
+
+impl GamutConfig {
+    pub fn normalize(&mut self) {
+        if self.cycle_modes.is_empty() {
+            self.cycle_modes = vec![
+                GamutMode::ProP3,
+                GamutMode::Srgb,
+                GamutMode::CinemaP3,
+                GamutMode::Native,
+            ];
+        }
+        if self.hotkey_target.trim().is_empty() {
+            self.hotkey_target = "KeyG".to_string();
+        }
+    }
+}
+
 /// What to send when a trigger fires: zero or more modifiers plus one target.
 ///
 /// `target` is an id from [`crate::catalog`] - either a keyboard key (`"KeyA"`,
@@ -24,17 +135,20 @@ pub struct Action {
     /// Optional arguments passed when launching an `.exe`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_args: Option<String>,
+    /// Optional color gamut action (`Cycle` or specific `GamutMode`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gamut: Option<GamutAction>,
 }
 
 impl Action {
-    /// True when neither a key/mouse target nor a program launch is configured.
+    /// True when no key/mouse target, program launch, or gamut action is configured.
     pub fn is_unset(&self) -> bool {
         let has_launch = self
             .launch
             .as_deref()
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false);
-        self.target.is_none() && !has_launch
+        self.target.is_none() && !has_launch && self.gamut.is_none()
     }
 
     pub fn is_launch(&self) -> bool {
@@ -658,6 +772,8 @@ pub struct Config {
     pub haptics: HapticsConfig,
     /// Refresh-rate / HDR profiles for the built-in panel.
     pub profiles: ProfilesConfig,
+    /// Color gamut switching & global shortcut configuration.
+    pub gamut: GamutConfig,
     pub oem_keys: Vec<OemKey>,
 }
 
@@ -675,6 +791,7 @@ impl Default for Config {
             touchpad: TouchpadConfig::default(),
             haptics: HapticsConfig::default(),
             profiles: ProfilesConfig::default(),
+            gamut: GamutConfig::default(),
             oem_keys: default_oem_keys(),
         }
     }
@@ -691,6 +808,7 @@ impl Config {
         self.touchpad.normalize();
         self.haptics.normalize();
         self.profiles.normalize();
+        self.gamut.normalize();
         for key in &mut self.oem_keys {
             if let Some(short) = legacy_overlong_oem_prefix(&key.report_hex) {
                 key.report_hex = short.to_string();

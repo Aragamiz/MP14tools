@@ -1069,7 +1069,7 @@ dependencies = [
 
 [[package]]
 name = "mp14tools"
-version = "0.9.2"
+version = "0.9.5"
 dependencies = [
  "eframe",
  "serde",

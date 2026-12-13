@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 
 use crate::catalog;
-use crate::config::{self, Action, Config, HapticsConfig, ProfileSwitchAction};
+use crate::config::{self, Action, Config, GamutAction, GamutMode, HapticsConfig, ProfileSwitchAction};
 use crate::state::Shared;
 
 const WINDOW_TITLE: &str = "MP14Tools";
@@ -36,10 +36,19 @@ enum Tab {
     Touchpad,
     OemKeys,
     Display,
+    Gamut,
     Power,
+    Nfc,
     Log,
     General,
     About,
+}
+
+enum NfcWorkerMsg {
+    Read(Result<crate::nfc::TagReadResult, String>),
+    Write(Result<crate::nfc::TagWriteReport, String>),
+    Probe(Result<crate::nfc::SessionConfigStatus, String>),
+    ExportFactory(Result<Vec<u8>, String>, std::path::PathBuf),
 }
 
 pub struct SettingsApp {
@@ -67,6 +76,20 @@ pub struct SettingsApp {
     apps_rx: Option<std::sync::mpsc::Receiver<Vec<crate::efficiency::RunningApp>>>,
     update_rx: Option<std::sync::mpsc::Receiver<Result<crate::updater::ReleaseInfo, String>>>,
     update_result: Option<Result<crate::updater::ReleaseInfo, String>>,
+    gamut_status: Option<crate::gamut::GamutStatus>,
+    gamut_profiles: Vec<crate::gamut::GamutProfileInfo>,
+    gamut_probe_at: Option<Instant>,
+    nfc_status: Option<Result<crate::nfc::SessionConfigStatus, String>>,
+    nfc_tag: Option<crate::nfc::TagReadResult>,
+    nfc_write_kind: u8,
+    nfc_text_lang: String,
+    nfc_text_body: String,
+    nfc_uri_body: String,
+    nfc_show_hex: bool,
+    nfc_busy: bool,
+    nfc_rx: Option<std::sync::mpsc::Receiver<NfcWorkerMsg>>,
+    nfc_op_message: String,
+    nfc_backups: Option<crate::nfc::BackupOverview>,
 }
 
 impl SettingsApp {
@@ -110,6 +133,20 @@ impl SettingsApp {
             apps_rx: None,
             update_rx: None,
             update_result: None,
+            gamut_status: None,
+            gamut_profiles: Vec::new(),
+            gamut_probe_at: None,
+            nfc_status: None,
+            nfc_tag: None,
+            nfc_write_kind: 0,
+            nfc_text_lang: "zh".to_string(),
+            nfc_text_body: String::new(),
+            nfc_uri_body: "https://".to_string(),
+            nfc_show_hex: false,
+            nfc_busy: false,
+            nfc_rx: None,
+            nfc_op_message: String::new(),
+            nfc_backups: None,
         }
     }
 
@@ -259,7 +296,9 @@ impl SettingsApp {
             (Tab::Touchpad, "触摸板"),
             (Tab::OemKeys, "OEM 按键"),
             (Tab::Display, "显示"),
+            (Tab::Gamut, "色域"),
             (Tab::Power, "省电"),
+            (Tab::Nfc, "NFC 标签"),
             (Tab::Log, "日志"),
             (Tab::General, "通用"),
             (Tab::About, about_label),
@@ -418,8 +457,32 @@ impl SettingsApp {
         ui.add_space(CARD_GAP);
         let mut action = self.working.touchpad.action.clone();
         card(ui, Some("重按触发"), |ui| {
+            ui.add_space(4.0);
+            let mut tp_mode: u8 = if action.gamut.is_some() { 1 } else { 0 };
+            ui.horizontal(|ui| {
+                ui.label("触发动作类型");
+                if ui.radio_value(&mut tp_mode, 0, "按键 / 组合键").clicked() {
+                    action.gamut = None;
+                    changed = true;
+                }
+                if ui.radio_value(&mut tp_mode, 1, "切换色域（HDR 下自动禁用）").clicked() {
+                    action.target = None;
+                    action.modifiers.clear();
+                    action.launch = None;
+                    action.launch_args = None;
+                    if action.gamut.is_none() {
+                        action.gamut = Some(GamutAction::Cycle);
+                    }
+                    changed = true;
+                }
+            });
             ui.add_space(6.0);
-            if action_editor(ui, "touchpad", &mut action) {
+            if tp_mode == 1 {
+                let cur = action.gamut.unwrap_or(GamutAction::Cycle);
+                if gamut_action_picker(ui, "tp-gamut", &mut action.gamut, cur) {
+                    changed = true;
+                }
+            } else if action_editor(ui, "touchpad", &mut action) {
                 changed = true;
             }
         });
@@ -570,6 +633,7 @@ impl SettingsApp {
                         key.action.modifiers.clear();
                         key.action.launch = None;
                         key.action.launch_args = None;
+                        key.action.gamut = None;
                     }
                     changed = true;
                 }
@@ -653,8 +717,10 @@ impl SettingsApp {
                             ui.separator();
                             ui.add_space(8.0);
 
-                            // Action mode: 0 = Official, 1 = Key/Combo, 2 = Launch Program/UWP
-                            let mut mode: u8 = if key.action.is_launch() {
+                            // Action mode: 0 = Official, 1 = Key/Combo, 2 = Launch Program/UWP, 3 = Color Gamut
+                            let mut mode: u8 = if key.action.gamut.is_some() {
+                                3
+                            } else if key.action.is_launch() {
                                 2
                             } else if key.action.target.is_some() {
                                 1
@@ -670,11 +736,13 @@ impl SettingsApp {
                                     key.action.modifiers.clear();
                                     key.action.launch = None;
                                     key.action.launch_args = None;
+                                    key.action.gamut = None;
                                     changed = true;
                                 }
                                 if ui.radio_value(&mut mode, 1, "按键 / 组合键").clicked() {
                                     key.action.launch = None;
                                     key.action.launch_args = None;
+                                    key.action.gamut = None;
                                     if key.action.target.is_none() {
                                         key.action.target = Some("F13".to_string());
                                     }
@@ -683,8 +751,19 @@ impl SettingsApp {
                                 if ui.radio_value(&mut mode, 2, "打开程序 (EXE / UWP)").clicked() {
                                     key.action.target = None;
                                     key.action.modifiers.clear();
+                                    key.action.gamut = None;
                                     if !key.action.is_launch() {
                                         key.action.launch = Some("notepad.exe".to_string());
+                                    }
+                                    changed = true;
+                                }
+                                if ui.radio_value(&mut mode, 3, "切换色域").clicked() {
+                                    key.action.target = None;
+                                    key.action.modifiers.clear();
+                                    key.action.launch = None;
+                                    key.action.launch_args = None;
+                                    if key.action.gamut.is_none() {
+                                        key.action.gamut = Some(GamutAction::Cycle);
                                     }
                                     changed = true;
                                 }
@@ -705,6 +784,17 @@ impl SettingsApp {
                                         changed = true;
                                     }
                                 }
+                                3 => {
+                                    let cur = key.action.gamut.unwrap_or(GamutAction::Cycle);
+                                    if gamut_action_picker(
+                                        ui,
+                                        &format!("oem-gamut-{selected_idx}"),
+                                        &mut key.action.gamut,
+                                        cur,
+                                    ) {
+                                        changed = true;
+                                    }
+                                }
                                 _ => {
                                     let mut launch = key.action.launch.clone().unwrap_or_default();
                                     let mut args =
@@ -722,7 +812,7 @@ impl SettingsApp {
                                         {
                                             changed = true;
                                         }
-                                        if ui.button("选择 EXE...").clicked() {
+                                        if ui.button("选择程序/脚本...").clicked() {
                                             if let Some(path) = crate::input::pick_program_file() {
                                                 launch = path;
                                                 changed = true;
@@ -763,6 +853,7 @@ impl SettingsApp {
                                                 } else {
                                                     Some(args.clone())
                                                 },
+                                                gamut: None,
                                             };
                                             self.status = match crate::input::send(&preview_action) {
                                                 Ok(msg) => format!("测试成功：{msg}"),
@@ -1906,6 +1997,651 @@ impl SettingsApp {
             );
         });
     }
+
+    fn refresh_gamut_probe(&mut self) {
+        crate::display::invalidate();
+        let status = crate::gamut::probe_status();
+        let profiles = crate::gamut::discover_profiles(&status.panel_hw_id);
+        self.gamut_status = Some(status);
+        self.gamut_profiles = profiles;
+        self.gamut_probe_at = Some(Instant::now());
+    }
+
+    fn gamut_tab(&mut self, ui: &mut egui::Ui) {
+        page_header(
+            ui,
+            "色域切换",
+            "参考电脑管家色彩风格切换面板色域（3D LUT + Windows ICC），切换时弹出 OSD 横幅；HDR 开启时自动失效保护。",
+        );
+
+        let need_refresh = self.gamut_status.is_none()
+            || self
+                .gamut_probe_at
+                .map(|t| t.elapsed() >= Duration::from_secs(2))
+                .unwrap_or(true);
+        if need_refresh {
+            self.refresh_gamut_probe();
+        }
+        let status = self.gamut_status.clone().unwrap_or_default();
+        let hdr_locked = status.hdr_enabled;
+
+        card(ui, Some("内置面板与 HDR 状态"), |ui| {
+            ui.horizontal(|ui| {
+                status_dot(
+                    ui,
+                    if hdr_locked {
+                        egui::Color32::from_rgb(0xD1, 0x74, 0x2B)
+                    } else if status.internal_found {
+                        status_color(true)
+                    } else {
+                        egui::Color32::GRAY
+                    },
+                    true,
+                );
+                let txt = if !status.internal_found {
+                    "未检测到内置屏幕".to_string()
+                } else if hdr_locked {
+                    "HDR 已开启 —— 色域切换已自动禁用（hdr下失效）".to_string()
+                } else {
+                    "SDR 模式就绪 —— 支持随时切换色域并弹出 OSD 横幅".to_string()
+                };
+                ui.label(egui::RichText::new(txt).strong());
+            });
+            ui.add_space(6.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "面板型号：{}",
+                    if status.panel_hw_id.is_empty() {
+                        "未识别".to_string()
+                    } else {
+                        status.panel_hw_id.clone()
+                    }
+                ));
+                ui.separator();
+                ui.label(format!(
+                    "硬件 3D LUT (IGCL)：{}",
+                    if hdr_locked {
+                        "HDR 模式下旁路"
+                    } else if status.igcl_3dlut_supported {
+                        "支持"
+                    } else {
+                        "不支持（仅用 ICC）"
+                    }
+                ));
+                ui.separator();
+                ui.label(format!(
+                    "当前 ICC：{}",
+                    if status.active_icc.is_empty() {
+                        "系统默认"
+                    } else {
+                        &status.active_icc
+                    }
+                ));
+            });
+
+            if hdr_locked {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(
+                        "提示：开启 HDR 后显示管线由系统接管为广色域 PQ 输出，此时色域切换与 3D LUT 均已锁定失效；请先在「显示」页或 Windows 设置关闭 HDR。",
+                    )
+                    .size(12.5)
+                    .color(egui::Color32::from_rgb(0xD1, 0x74, 0x2B)),
+                );
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("刷新状态").clicked() {
+                    self.refresh_gamut_probe();
+                }
+                if hdr_locked && ui.button("前往显示设置关闭 HDR").clicked() {
+                    self.tab = Tab::Display;
+                }
+            });
+        });
+        ui.add_space(CARD_GAP);
+
+        card(ui, Some("色彩模式一键切换"), |ui| {
+            ui.horizontal(|ui| {
+                ui.label("当前记录模式：");
+                ui.label(egui::RichText::new(self.working.gamut.current_mode.label()).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(!hdr_locked, egui::Button::new("循环切换到下一档"))
+                        .clicked()
+                    {
+                        match crate::state::execute_gamut_action(
+                            &self.shared,
+                            GamutAction::Cycle,
+                            "色域页面",
+                        ) {
+                            Ok(mode) => {
+                                self.working.gamut.current_mode = mode;
+                                self.status = format!("已切换色域：{}", mode.label());
+                                self.refresh_gamut_probe();
+                            }
+                            Err(err) => self.status = err,
+                        }
+                    }
+                });
+            });
+            ui.add_space(8.0);
+
+            let profiles = self.gamut_profiles.clone();
+            egui::Grid::new("gamut-mode-grid")
+                .num_columns(2)
+                .spacing(egui::vec2(10.0, 8.0))
+                .show(ui, |ui| {
+                    for (idx, p) in profiles.iter().enumerate() {
+                        let is_current = self.working.gamut.current_mode == p.mode;
+                        let ready_hint = if p.mode == GamutMode::Native {
+                            "原生还原".to_string()
+                        } else if p.m3d_path.is_some() && p.icc_name.is_some() {
+                            "3D LUT + ICC 就绪".to_string()
+                        } else if p.m3d_path.is_some() {
+                            "3D LUT 就绪".to_string()
+                        } else if p.icc_name.is_some() {
+                            "仅 ICC 配置".to_string()
+                        } else {
+                            "未检测到配置文件".to_string()
+                        };
+
+                        ui.vertical(|ui| {
+                            ui.set_min_width(240.0);
+                            let btn_text = if is_current {
+                                format!("✓ {} [当前]", p.label)
+                            } else {
+                                p.label.clone()
+                            };
+                            let resp = ui.add_enabled(
+                                !hdr_locked,
+                                egui::Button::selectable(is_current, btn_text)
+                                    .min_size(egui::vec2(236.0, 30.0)),
+                            );
+                            if resp.clicked() {
+                                match crate::state::execute_gamut_action(
+                                    &self.shared,
+                                    GamutAction::Set(p.mode),
+                                    "色域页面",
+                                ) {
+                                    Ok(mode) => {
+                                        self.working.gamut.current_mode = mode;
+                                        self.status = format!("已切换色域：{}", mode.label());
+                                        self.refresh_gamut_probe();
+                                    }
+                                    Err(err) => self.status = err,
+                                }
+                            }
+                            ui.label(
+                                egui::RichText::new(format!("{} · {ready_hint}", p.description))
+                                    .size(11.5)
+                                    .weak(),
+                            );
+                        });
+                        if idx % 2 == 1 {
+                            ui.end_row();
+                        }
+                    }
+                });
+        });
+        ui.add_space(CARD_GAP);
+
+        let mut changed = false;
+        card(ui, Some("循环列表与 Fn / 组合键绑定"), |ui| {
+            ui.label(egui::RichText::new("参与「循环切换」的色域档位：").strong());
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for &mode in crate::gamut::available_modes() {
+                    let mut in_cycle = self.working.gamut.cycle_modes.contains(&mode);
+                    if ui.checkbox(&mut in_cycle, mode.label()).changed() {
+                        if in_cycle {
+                            if !self.working.gamut.cycle_modes.contains(&mode) {
+                                self.working.gamut.cycle_modes.push(mode);
+                            }
+                        } else if self.working.gamut.cycle_modes.len() > 1 {
+                            self.working.gamut.cycle_modes.retain(|&m| m != mode);
+                        }
+                        changed = true;
+                    }
+                }
+            });
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(8.0);
+
+            changed |= ui
+                .checkbox(
+                    &mut self.working.gamut.hotkey_enabled,
+                    "启用全局键盘组合键循环切换色域",
+                )
+                .changed();
+
+            ui.add_space(4.0);
+            ui.add_enabled_ui(self.working.gamut.hotkey_enabled, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("组合键修饰符");
+                    for (mod_id, label, _) in catalog::MODIFIERS {
+                        let mut on = self
+                            .working
+                            .gamut
+                            .hotkey_modifiers
+                            .iter()
+                            .any(|v| v.eq_ignore_ascii_case(mod_id));
+                        if ui.toggle_value(&mut on, *label).changed() {
+                            self.working
+                                .gamut
+                                .hotkey_modifiers
+                                .retain(|v| !v.eq_ignore_ascii_case(mod_id));
+                            if on {
+                                self.working
+                                    .gamut
+                                    .hotkey_modifiers
+                                    .push((*mod_id).to_string());
+                            }
+                            changed = true;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("主键");
+                    let selected_label = catalog::label_of(&self.working.gamut.hotkey_target);
+                    egui::ComboBox::from_id_salt("gamut-hotkey-target")
+                        .selected_text(selected_label)
+                        .width(180.0)
+                        .show_ui(ui, |ui| {
+                            for option in catalog::key_options() {
+                                let selected = option
+                                    .id
+                                    .eq_ignore_ascii_case(&self.working.gamut.hotkey_target);
+                                if ui.selectable_label(selected, option.label).clicked() {
+                                    self.working.gamut.hotkey_target = option.id.to_string();
+                                    changed = true;
+                                }
+                            }
+                        });
+                });
+            });
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("前往 OEM 按键绑定 Fn 热键").clicked() {
+                    self.tab = Tab::OemKeys;
+                }
+                hint(
+                    ui,
+                    "可在 OEM 按键页中将任意 Fn 键 / 管家键 / 触摸板重按设为「切换色域」。",
+                );
+            });
+        });
+
+        if changed {
+            self.mark_dirty();
+        }
+    }
+
+    fn poll_nfc_worker(&mut self) {
+        let Some(rx) = &self.nfc_rx else {
+            return;
+        };
+        if let Ok(msg) = rx.try_recv() {
+            self.nfc_busy = false;
+            self.nfc_rx = None;
+            match msg {
+                NfcWorkerMsg::Probe(res) => {
+                    self.nfc_op_message = match &res {
+                        Ok(s) => format!("设备就绪（CONFIG_1=0x{:02X}）", s.raw_config1),
+                        Err(e) => e.clone(),
+                    };
+                    self.nfc_status = Some(res);
+                }
+                NfcWorkerMsg::Read(res) => match res {
+                    Ok(tag) => {
+                        self.nfc_status = tag.session.clone().map(Ok);
+                        self.nfc_op_message = if tag.factory_backup_created {
+                            format!("{}；已自动创建首次原厂备份", tag.note)
+                        } else {
+                            tag.note.clone()
+                        };
+                        self.nfc_tag = Some(tag);
+                        self.nfc_backups = Some(crate::nfc::inspect_backups());
+                    }
+                    Err(e) => {
+                        self.nfc_op_message = format!("读取失败：{e}");
+                    }
+                },
+                NfcWorkerMsg::Write(res) => match res {
+                    Ok(rep) => {
+                        self.nfc_op_message = format!(
+                            "写入并回读校验成功（修改 {} 个块，备份：{}）",
+                            rep.changed_blocks,
+                            rep.backup_path.display()
+                        );
+                        self.nfc_backups = Some(crate::nfc::inspect_backups());
+                        self.start_nfc_read();
+                    }
+                    Err(e) => {
+                        self.nfc_op_message = format!("写入失败：{e}");
+                    }
+                },
+                NfcWorkerMsg::ExportFactory(res, dest) => match res {
+                    Ok(bytes) => {
+                        self.nfc_op_message = match crate::nfc::export_bin(&dest, &bytes) {
+                            Ok(()) => format!("已备份原厂镜像至 {}", dest.display()),
+                            Err(e) => e,
+                        };
+                        self.nfc_backups = Some(crate::nfc::inspect_backups());
+                    }
+                    Err(e) => {
+                        self.nfc_op_message = format!("备份原厂失败：{e}");
+                    }
+                },
+            }
+        }
+    }
+
+    fn start_nfc_export_factory(&mut self, dest: std::path::PathBuf) {
+        if self.nfc_busy {
+            return;
+        }
+        self.nfc_busy = true;
+        self.nfc_op_message = "正在准备并导出原厂 NFC 备份 (.bin)...".to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.nfc_rx = Some(rx);
+        let wake = self.shared.clone();
+        std::thread::spawn(move || {
+            let res = crate::nfc::ensure_and_load_factory_backup();
+            let _ = tx.send(NfcWorkerMsg::ExportFactory(res, dest));
+            wake.wake_ui();
+        });
+    }
+
+    fn start_nfc_probe(&mut self) {
+        if self.nfc_busy {
+            return;
+        }
+        self.nfc_busy = true;
+        self.nfc_op_message = "正在检测 NTAG5332 设备...".to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.nfc_rx = Some(rx);
+        let wake = self.shared.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(NfcWorkerMsg::Probe(crate::nfc::device_available()));
+            wake.wake_ui();
+        });
+    }
+
+    fn start_nfc_read(&mut self) {
+        if self.nfc_busy {
+            return;
+        }
+        self.nfc_busy = true;
+        self.nfc_op_message = "正在读取 2044 字节 EEPROM...".to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.nfc_rx = Some(rx);
+        let wake = self.shared.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(NfcWorkerMsg::Read(crate::nfc::read_tag()));
+            wake.wake_ui();
+        });
+    }
+
+    fn start_nfc_write_task<F>(&mut self, status_msg: &str, f: F)
+    where
+        F: FnOnce() -> Result<crate::nfc::TagWriteReport, String> + Send + 'static,
+    {
+        if self.nfc_busy {
+            return;
+        }
+        self.nfc_busy = true;
+        self.nfc_op_message = status_msg.to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.nfc_rx = Some(rx);
+        let wake = self.shared.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(NfcWorkerMsg::Write(f()));
+            wake.wake_ui();
+        });
+    }
+
+    fn start_nfc_write_bytes(&mut self, bytes: Vec<u8>) {
+        self.start_nfc_write_task("正在自动备份并差量写入 NTAG5332...", move || {
+            crate::nfc::write_user_eeprom(&bytes)
+        });
+    }
+
+    fn nfc_tab(&mut self, ui: &mut egui::Ui) {
+        self.poll_nfc_worker();
+        if self.nfc_busy {
+            ui.ctx().request_repaint_after(Duration::from_millis(120));
+        }
+        if self.nfc_status.is_none() && !self.nfc_busy {
+            self.start_nfc_probe();
+        }
+
+        page_header(
+            ui,
+            "NFC 标签 (NTAG5332)",
+            "免权限读写内置 NXP NTAG5332 标签，支持备份原厂、写入自定义 NDEF Tag、恢复 .bin 与一键恢复原厂。",
+        );
+
+        if self.nfc_backups.is_none() {
+            self.nfc_backups = Some(crate::nfc::inspect_backups());
+        }
+        let backups = self.nfc_backups.clone().unwrap_or_default();
+
+        card(ui, Some("标签连接与备份恢复"), |ui| {
+            ui.horizontal(|ui| {
+                let ok = matches!(self.nfc_status, Some(Ok(_)));
+                status_dot(
+                    ui,
+                    if self.nfc_busy {
+                        egui::Color32::from_rgb(0xD1, 0x74, 0x2B)
+                    } else {
+                        status_color(ok)
+                    },
+                    true,
+                );
+                let label = match &self.nfc_status {
+                    Some(Ok(s)) => {
+                        if s.sram_mirror_mode {
+                            format!(
+                                "已连接 NTAG5332（SRAM Mirror 模式 CONFIG_1=0x{:02X}，写入已保护）",
+                                s.raw_config1
+                            )
+                        } else {
+                            format!(
+                                "已连接 NTAG5332（用户区 2044 B，CONFIG_1=0x{:02X}）",
+                                s.raw_config1
+                            )
+                        }
+                    }
+                    Some(Err(e)) => format!("未就绪：{e}"),
+                    None => "正在探测设备...".to_string(),
+                };
+                ui.label(egui::RichText::new(label).strong());
+            });
+
+            if backups.factory_exists {
+                ui.add_space(4.0);
+                let preview = backups
+                    .factory_records
+                    .first()
+                    .map(crate::nfc::NdefKind::summary)
+                    .unwrap_or_else(|| format!("{} 字节镜像", backups.factory_bytes));
+                ui.label(
+                    egui::RichText::new(format!("原厂备份已就绪：{preview}"))
+                        .size(12.0)
+                        .weak(),
+                );
+            } else {
+                ui.add_space(4.0);
+                hint(
+                    ui,
+                    "尚未保存首次原厂备份；点击「读取标签」或「备份原厂 (.bin)」会自动留存。",
+                );
+            }
+
+            if !self.nfc_op_message.is_empty() {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(&self.nfc_op_message).size(12.0).weak());
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(!self.nfc_busy, |ui| {
+                    if ui.button("读取标签").clicked() {
+                        self.start_nfc_read();
+                    }
+                    if ui.button("备份原厂 (.bin)").clicked() {
+                        if let Some(dest) = crate::input::pick_bin_file(true) {
+                            self.start_nfc_export_factory(dest);
+                        }
+                    }
+                    if ui.button("恢复 .bin").clicked() {
+                        if let Some(path) = crate::input::pick_bin_file(false) {
+                            self.start_nfc_write_task(
+                                "正在从 .bin 恢复写入 NTAG5332...",
+                                move || crate::nfc::import_and_write_bin(&path),
+                            );
+                        }
+                    }
+                    if ui
+                        .add_enabled(backups.factory_exists, egui::Button::new("恢复原厂"))
+                        .clicked()
+                    {
+                        self.start_nfc_write_task("正在恢复首次原厂备份...", || {
+                            crate::nfc::restore_factory_backup()
+                        });
+                    }
+                });
+            });
+
+            ui.add_space(6.0);
+            hint(
+                ui,
+                "安全边界：仅读写用户区 0x0000..=0x01FE（禁止触碰 0x01FF/配置区）；每次写入前自动备份并回读校验。",
+            );
+        });
+        ui.add_space(CARD_GAP);
+
+        if let Some(ref tag) = self.nfc_tag {
+            card(ui, Some("当前标签解析内容"), |ui| {
+                if tag.records.is_empty() {
+                    hint(ui, "未检测到标准 Type 5 NDEF 记录（可能是空标签或自定义原始数据）。");
+                } else {
+                    for (idx, rec) in tag.records.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(format!("#{}", idx + 1)).strong());
+                            ui.label(rec.summary());
+                        });
+                    }
+                }
+                ui.add_space(6.0);
+                ui.checkbox(&mut self.nfc_show_hex, "查看前 256 字节十六进制转储");
+                if self.nfc_show_hex {
+                    let preview_len = tag.raw.len().min(256);
+                    let mut hex_lines = String::new();
+                    for (row, chunk) in tag.raw[..preview_len].chunks(16).enumerate() {
+                        use std::fmt::Write;
+                        let _ = write!(hex_lines, "{:04X}: ", row * 16);
+                        for b in chunk {
+                            let _ = write!(hex_lines, "{b:02X} ");
+                        }
+                        let _ = write!(hex_lines, " ");
+                        for &b in chunk {
+                            let ch = if (0x20..=0x7E).contains(&b) {
+                                b as char
+                            } else {
+                                '.'
+                            };
+                            hex_lines.push(ch);
+                        }
+                        hex_lines.push('\n');
+                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("nfc-hex-view")
+                        .max_height(150.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut hex_lines.as_str())
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
+                }
+            });
+            ui.add_space(CARD_GAP);
+        }
+
+        card(ui, Some("写入自定义 NDEF 数据"), |ui| {
+            ui.horizontal(|ui| {
+                ui.label("记录格式");
+                ui.radio_value(&mut self.nfc_write_kind, 0, "文本 (NDEF Text)");
+                ui.radio_value(&mut self.nfc_write_kind, 1, "网页 / URI (NDEF URI)");
+            });
+            ui.add_space(8.0);
+
+            if self.nfc_write_kind == 0 {
+                ui.horizontal(|ui| {
+                    ui.label("语言代码");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.nfc_text_lang)
+                            .desired_width(60.0)
+                            .hint_text("zh / en"),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.label("文本内容（UTF-8）");
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.nfc_text_body)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(3)
+                        .hint_text("输入要写入笔记本 NFC 区域的文本或口令..."),
+                );
+                ui.add_space(8.0);
+                ui.add_enabled_ui(!self.nfc_busy, |ui| {
+                    if ui.button("备份并写入文本到 NFC").clicked() {
+                        match crate::nfc::encode_type5_text(
+                            &self.nfc_text_lang,
+                            &self.nfc_text_body,
+                        ) {
+                            Ok(bytes) => self.start_nfc_write_bytes(bytes),
+                            Err(e) => self.nfc_op_message = e,
+                        }
+                    }
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("快捷前缀：");
+                    for prefix in ["https://", "http://", "tel:", "mailto:"] {
+                        if ui.small_button(prefix).clicked() {
+                            self.nfc_uri_body = prefix.to_string();
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label("目标链接 / URI");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.nfc_uri_body)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("如 https://github.com/Aragamiz/MP14tools"),
+                );
+                ui.add_space(8.0);
+                ui.add_enabled_ui(!self.nfc_busy, |ui| {
+                    if ui.button("备份并写入 URI 到 NFC").clicked() {
+                        match crate::nfc::encode_type5_uri(&self.nfc_uri_body) {
+                            Ok(bytes) => self.start_nfc_write_bytes(bytes),
+                            Err(e) => self.nfc_op_message = e,
+                        }
+                    }
+                });
+            }
+        });
+    }
 }
 
 impl eframe::App for SettingsApp {
@@ -1943,7 +2679,9 @@ impl eframe::App for SettingsApp {
                 Tab::Touchpad => self.touchpad_tab(ui),
                 Tab::OemKeys => self.oem_keys_tab(ui),
                 Tab::Display => self.display_tab(ui),
+                Tab::Gamut => self.gamut_tab(ui),
                 Tab::Power => self.power_tab(ui),
+                Tab::Nfc => self.nfc_tab(ui),
                 Tab::Log => self.log_tab(ui),
                 Tab::General => self.general_tab(ui),
                 Tab::About => self.about_tab(ui),
@@ -1963,10 +2701,55 @@ impl eframe::App for SettingsApp {
         }
 
         // Slow heartbeat keeps display status & live efficiency counts fresh.
-        if self.tab == Tab::Display || self.tab == Tab::Power {
+        if self.tab == Tab::Display || self.tab == Tab::Power || self.tab == Tab::Gamut {
             ui.ctx().request_repaint_after(Duration::from_secs(2));
         }
     }
+}
+
+fn gamut_action_picker(
+    ui: &mut egui::Ui,
+    id: &str,
+    slot: &mut Option<GamutAction>,
+    cur: GamutAction,
+) -> bool {
+    let mut changed = false;
+    let label = match cur {
+        GamutAction::Cycle => "循环切换已选色域".to_string(),
+        GamutAction::Set(m) => format!("固定切换到：{}", m.label()),
+    };
+    ui.horizontal(|ui| {
+        ui.label("色域目标");
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(label)
+            .width(240.0)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(cur == GamutAction::Cycle, "循环切换已选色域")
+                    .clicked()
+                {
+                    *slot = Some(GamutAction::Cycle);
+                    changed = true;
+                }
+                ui.separator();
+                for &mode in crate::gamut::available_modes() {
+                    let item = GamutAction::Set(mode);
+                    if ui
+                        .selectable_label(cur == item, format!("{}（{}）", mode.label(), mode.short_badge()))
+                        .clicked()
+                    {
+                        *slot = Some(item);
+                        changed = true;
+                    }
+                }
+            });
+    });
+    ui.add_space(4.0);
+    hint(
+        ui,
+        "触发时自动弹出 OSD 横幅显示切换结果；若当前已开启 HDR，则自动禁止切换并弹窗提示。",
+    );
+    changed
 }
 
 /// Modifier toggles plus a grouped target picker. Returns true when edited.

@@ -16,10 +16,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, VIRTUAL_KEY,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
 use crate::catalog::{self, MouseButton};
-use crate::config::Action;
+use crate::config::{Action, GamutAction};
 
 /// `mouseData` values identifying the two extra mouse buttons.
 const XBUTTON1_DATA: u32 = 0x0001;
@@ -28,6 +28,15 @@ const XBUTTON2_DATA: u32 = 0x0002;
 /// Send `action` (keyboard/mouse combo or program/UWP launch).
 /// Returns a description of what was executed, or a reason why not.
 pub fn send(action: &Action) -> Result<String, String> {
+    if let Some(gamut_action) = action.gamut {
+        let mode = match gamut_action {
+            GamutAction::Cycle => crate::config::GamutMode::ProP3,
+            GamutAction::Set(m) => m,
+        };
+        crate::gamut::apply_gamut(mode)?;
+        return Ok(describe(action));
+    }
+
     if let Some(cmd) = action.launch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let args = action.launch_args.as_deref().unwrap_or("").trim();
         launch_program(cmd, args)?;
@@ -76,6 +85,13 @@ pub fn send(action: &Action) -> Result<String, String> {
 
 /// Human-readable summary such as `Ctrl + Shift + 鼠标中键` or `启动 notepad.exe`.
 pub fn describe(action: &Action) -> String {
+    if let Some(gamut_action) = action.gamut {
+        return match gamut_action {
+            GamutAction::Cycle => "色域：循环切换".to_string(),
+            GamutAction::Set(m) => format!("色域：{}", m.label()),
+        };
+    }
+
     if let Some(cmd) = action.launch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         return format!("启动 {}", short_launch_label(cmd));
     }
@@ -151,17 +167,63 @@ fn mouse_input(button: MouseButton, down: bool) -> INPUT {
     }
 }
 
-/// Launch an `.exe`, `.lnk`, URI scheme (`ms-settings:`), or UWP app (`shell:AppsFolder\...`).
+/// Launch an `.exe`, `.ps1`, `.bat`/`.cmd`, `.lnk`, URI scheme, or UWP app (`shell:AppsFolder\...`).
 fn launch_program(target: &str, args: &str) -> Result<(), String> {
+    launch_with_options(target, args, false)
+}
+
+/// Launch a program or PowerShell/batch script, optionally hiding console windows.
+pub fn launch_with_options(target: &str, args: &str, hide_window: bool) -> Result<(), String> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("未填写程序或脚本路径".to_string());
+    }
+
+    let ext = Path::new(trimmed)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if ext == "ps1" {
+        let mut cmd = std::process::Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", trimmed]);
+        for arg in split_command_args(args) {
+            cmd.arg(arg);
+        }
+        if hide_window {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd.spawn()
+            .map_err(|e| format!("启动 PowerShell 脚本失败：{e}"))?;
+        return Ok(());
+    }
+
+    if (ext == "bat" || ext == "cmd") && hide_window {
+        let trimmed_args = args.trim();
+        let command_line = if trimmed_args.is_empty() {
+            format!("\"{trimmed}\"")
+        } else {
+            format!("\"{trimmed}\" {trimmed_args}")
+        };
+        let mut cmd = std::process::Command::new("cmd.exe");
+        cmd.args(["/C", &command_line]);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn()
+            .map_err(|e| format!("后台启动批处理脚本失败：{e}"))?;
+        return Ok(());
+    }
+
     let verb = crate::win::wide("open");
-    let (file_w, params_w) = if target
+    let (file_w, params_w) = if trimmed
         .get(..17)
         .map(|p| p.eq_ignore_ascii_case("shell:AppsFolder\\"))
         .unwrap_or(false)
     {
-        (crate::win::wide("explorer.exe"), crate::win::wide(target))
+        (crate::win::wide("explorer.exe"), crate::win::wide(trimmed))
     } else {
-        (crate::win::wide(target), crate::win::wide(args))
+        (crate::win::wide(trimmed), crate::win::wide(args))
     };
 
     let params_ptr = if params_w.len() > 1 {
@@ -170,6 +232,7 @@ fn launch_program(target: &str, args: &str) -> Result<(), String> {
         PCWSTR::null()
     };
 
+    let show = if hide_window { SW_HIDE } else { SW_SHOWNORMAL };
     let result = unsafe {
         ShellExecuteW(
             None,
@@ -177,7 +240,7 @@ fn launch_program(target: &str, args: &str) -> Result<(), String> {
             PCWSTR(file_w.as_ptr()),
             params_ptr,
             PCWSTR::null(),
-            SW_SHOWNORMAL,
+            show,
         )
     };
     let code = result.0 as isize;
@@ -185,6 +248,27 @@ fn launch_program(target: &str, args: &str) -> Result<(), String> {
         return Err(format!("启动失败（ShellExecute 代码 {code}）"));
     }
     Ok(())
+}
+
+fn split_command_args(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    for ch in input.trim().chars() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            c if c.is_whitespace() && !in_quotes => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 fn short_launch_label(cmd: &str) -> String {
@@ -248,8 +332,8 @@ pub fn pick_program_file() -> Option<String> {
         "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;",
         "Add-Type -AssemblyName System.Windows.Forms;",
         "$d = New-Object System.Windows.Forms.OpenFileDialog;",
-        "$d.Title = '选择要启动的程序';",
-        "$d.Filter = '程序与快捷方式 (*.exe;*.lnk;*.bat;*.cmd)|*.exe;*.lnk;*.bat;*.cmd|所有文件 (*.*)|*.*';",
+        "$d.Title = '选择要启动的程序或脚本';",
+        "$d.Filter = '程序与脚本 (*.exe;*.ps1;*.bat;*.cmd;*.lnk)|*.exe;*.ps1;*.bat;*.cmd;*.lnk|所有文件 (*.*)|*.*';",
         "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }"
     );
     let output = std::process::Command::new("powershell.exe")
@@ -262,5 +346,41 @@ pub fn pick_program_file() -> Option<String> {
         None
     } else {
         Some(path)
+    }
+}
+
+/// Open or save a `.bin` file for NFC EEPROM backup/restore.
+pub fn pick_bin_file(save: bool) -> Option<std::path::PathBuf> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = if save {
+        concat!(
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;",
+            "Add-Type -AssemblyName System.Windows.Forms;",
+            "$d = New-Object System.Windows.Forms.SaveFileDialog;",
+            "$d.Title = '导出 NFC 镜像 (.bin)';",
+            "$d.Filter = 'NFC 镜像文件 (*.bin)|*.bin|所有文件 (*.*)|*.*';",
+            "$d.FileName = 'nfc_backup.bin';",
+            "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }"
+        )
+    } else {
+        concat!(
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;",
+            "Add-Type -AssemblyName System.Windows.Forms;",
+            "$d = New-Object System.Windows.Forms.OpenFileDialog;",
+            "$d.Title = '选择要写入的 NFC 镜像 (.bin)';",
+            "$d.Filter = 'NFC 镜像文件 (*.bin)|*.bin|所有文件 (*.*)|*.*';",
+            "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }"
+        )
+    };
+    let output = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-STA", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if path.is_empty() {
+        None
+    } else {
+        Some(std::path::PathBuf::from(path))
     }
 }

@@ -8,13 +8,13 @@
 
 [简体中文](../README.md) | **English (Current)**
 
-Touchpad Deep-Press & Haptics · Official `OSDUtility` Takeover & Dual-Line Status OSD · OEM Key Workbench (Keys / EXE / UWP) · Unified Internal Display Switching (Direct / Interactive Notice) · Windows 11 EcoQoS & Hybrid-Core (P / E / LPE) Scheduling
+Touchpad Deep-Press & Haptics · Official `OSDUtility` Takeover & Dual-Line Status OSD · OEM Key Workbench · Dedicated Display Gamut Switcher (HDR-Locked) · Unified Display Switching · Windows 11 EcoQoS & Hybrid-Core Scheduling · Built-in `NTAG5332` NFC Tag Reader/Writer
 
-[**Releases**](https://github.com/Aragamiz/MP14tools/releases) · [**v0.9.2 Release Notes**](./releases/v0.9.2.md) · [**Build Report**](./BUILD-REPORT.md) · [**Issues**](https://github.com/Aragamiz/MP14tools/issues)
+[**Releases**](https://github.com/Aragamiz/MP14tools/releases) · [**v0.9.5 Release Notes**](./releases/v0.9.5.md) · [**Build Report**](./BUILD-REPORT.md) · [**Issues**](https://github.com/Aragamiz/MP14tools/issues)
 
 <p>
   <a href="https://github.com/Aragamiz/MP14tools/releases"><img src="https://img.shields.io/github/v/release/Aragamiz/MP14tools?style=flat-square&color=3186ff&label=Release" alt="Latest Release" /></a>
-  <img src="https://img.shields.io/badge/Version-0.9.2-0f172a?style=flat-square" alt="Version 0.9.2" />
+  <img src="https://img.shields.io/badge/Version-0.9.5-0f172a?style=flat-square" alt="Version 0.9.5" />
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20x64-1e293b?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/Stack-Rust%20%2B%20egui%20%2B%20Win32-334155?style=flat-square" alt="Tech Stack" />
   <a href="../LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-2563eb?style=flat-square" alt="License: GPL-3.0" /></a>
@@ -36,6 +36,8 @@ Touchpad Deep-Press & Haptics · Official `OSDUtility` Takeover & Dual-Line Stat
 - **Left-Right OEM Key Workbench**: Aligned two-column editor supporting **Official Action**, **Key / Chord**, and **Launch Program (`EXE / URI / UWP Apps`)**, live `HID_EVENT` prefix capture, and one-click reset to official actions.
 - **Unified Internal Display Switching (`Display` Tab)**: Combines 3-state power profiles (*AC / Battery / Battery Saver*) with **Direct (OSD)** or **Interactive Notice** mode (popup with internal `60 / 120 Hz` & `HDR` buttons, plus `Apply All` and `Ignore`). External monitors are never altered and are shown as read-only status.
 - **Merged EcoQoS & Hybrid-Core Scheduling (`Power` Tab)**: Combines Windows 11 background Efficiency Mode (`EcoQoS`), multi-condition LPE background preference (`Battery`, `Battery Saver`, `DC + Power Saving`, `Charge <= Threshold`, OR/AND), and **per-app P / E / LPE core rules** (*for targeting power-hungry background apps or games*) with recursive child-process trees and a live CPU%-sorted app picker.
+- **Dedicated `Gamut` Tab & Hotkey Switching (Disabled under HDR)**: Mirrors Xiaomi PC Manager's panel presets (`Pro P3` / `sRGB` / `Cinema P3` / `Native` / `eBook` / `Coding`) without admin rights via Intel IGCL 3D LUT (`.m3d`) + Windows WCS/ICC, with OSD banner feedback, OEM/Fn key or global shortcut binding, and automatic HDR lock.
+- **Built-in `NTAG5332` NFC Tag Management (`NFC` Tab)**: Zero-admin EEPROM reader/writer over `\\.\SPBNFC01` restricted strictly to user blocks `0x0000..=0x01FE`, featuring NDEF Text/URI writing, factory Xiaomi tag backup (`.bin`), restore from `.bin`, one-click factory restore, and read-back verification.
 
 ---
 

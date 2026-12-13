@@ -8,13 +8,15 @@ use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
-use crate::config::{Action, Config};
+use crate::config::{Action, Config, GamutAction, GamutMode};
 use crate::input;
 
 /// Posted to the tray window after an entry is pushed to `osd_queue`.
 pub const WM_MP14_OSD: u32 = WM_APP + 10;
 /// Posted to the tray window when a notice is waiting in [`crate::notice`].
 pub const WM_MP14_NOTICE: u32 = WM_APP + 11;
+/// Posted to the tray window when global hotkeys need re-registration.
+pub const WM_MP14_HOTKEY_SYNC: u32 = WM_APP + 12;
 
 /// Everything the background threads need to talk to each other and to the UI.
 pub struct Shared {
@@ -333,6 +335,11 @@ pub fn dispatch(shared: &Arc<Shared>, action: &Action, label: &str) {
         return;
     }
 
+    if let Some(gamut_action) = action.gamut {
+        let _ = execute_gamut_action(shared, gamut_action, label);
+        return;
+    }
+
     match input::send(action) {
         Ok(sent) => {
             let summary = format!("{label} → {sent}");
@@ -350,6 +357,57 @@ pub fn dispatch(shared: &Arc<Shared>, action: &Action, label: &str) {
         Err(error) => {
             crate::log::line(&format!("trigger failed for {label}: {error}"));
             shared.set_last_trigger(format!("{label} → 失败：{error}"));
+        }
+    }
+}
+
+/// Switch color gamut (`Cycle` or fixed `GamutMode`), persist active mode, and show banner OSD.
+pub fn execute_gamut_action(shared: &Arc<Shared>, action: GamutAction, label: &str) -> Result<GamutMode, String> {
+    let (current_mode, cycle_modes, osd_enabled) = shared
+        .config
+        .read()
+        .map(|cfg| (cfg.gamut.current_mode, cfg.gamut.cycle_modes.clone(), cfg.osd.enabled))
+        .unwrap_or((GamutMode::ProP3, Vec::new(), true));
+
+    let target = match action {
+        GamutAction::Cycle => crate::gamut::next_cycle_mode(current_mode, &cycle_modes),
+        GamutAction::Set(mode) => mode,
+    };
+
+    match crate::gamut::apply_gamut(target) {
+        Ok(detail) => {
+            if let Ok(mut cfg) = shared.config.write() {
+                cfg.gamut.current_mode = target;
+                if let Ok(text) = serde_json::to_string_pretty(&*cfg) {
+                    if crate::config::write_text(&crate::config::config_path(), &text).is_ok() {
+                        if let Ok(mut applied) = shared.config_text.lock() {
+                            *applied = text;
+                        }
+                    }
+                }
+            }
+            shared.config_generation.fetch_add(1, Ordering::SeqCst);
+            shared.wake_ui();
+
+            let summary = format!("{label} → {} ({detail})", target.label());
+            crate::log::line(&format!("trigger: {summary}"));
+            shared.set_last_trigger(summary);
+            if osd_enabled {
+                shared.queue_osd(format!(
+                    "色域切换 · {}\n{}",
+                    target.label(),
+                    target.short_badge()
+                ));
+            }
+            Ok(target)
+        }
+        Err(err) => {
+            crate::log::line(&format!("gamut blocked ({label}): {err}"));
+            shared.set_last_trigger(format!("{label} → 不可用：{err}"));
+            if osd_enabled {
+                shared.queue_osd(format!("色域切换不可用\n{err}"));
+            }
+            Err(err)
         }
     }
 }
