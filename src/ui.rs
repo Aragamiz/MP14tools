@@ -465,10 +465,19 @@ impl SettingsApp {
                     )
                     .clicked()
                 {
-                    self.status = match crate::official_osd::resume_once_elevated() {
-                        Ok(()) => "已请求恢复官方 OSDUtility.exe".to_string(),
-                        Err(error) => error,
-                    };
+                    match crate::official_osd::resume_once_elevated() {
+                        Ok(()) => {
+                            if self.working.oem_osd.auto_stop_official {
+                                self.working.oem_osd.auto_stop_official = false;
+                                self.mark_dirty();
+                                self.status =
+                                    "已请求恢复官方 OSDUtility.exe，并已关闭自动冻结".to_string();
+                            } else {
+                                self.status = "已请求恢复官方 OSDUtility.exe".to_string();
+                            }
+                        }
+                        Err(error) => self.status = error,
+                    }
                 }
 
                 if task_installed {

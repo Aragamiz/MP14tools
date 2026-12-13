@@ -69,54 +69,85 @@ fn run(shared: &Arc<Shared>, class: &str) -> windows::core::Result<()> {
         // The thread owns its COM apartment for its whole life.
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
 
-        let locator: IWbemLocator =
-            CoCreateInstance(&CLSID_WBEM_LOCATOR, None, CLSCTX_INPROC_SERVER)?;
-
-        let services: IWbemServices = locator.ConnectServer(
-            &BSTR::from(WMI_NAMESPACE),
-            &BSTR::new(),
-            &BSTR::new(),
-            &BSTR::new(),
-            0,
-            &BSTR::new(),
-            None,
-        )?;
-
-        // Without this the notification query comes back with access denied.
-        CoSetProxyBlanket(
-            &services,
-            RPC_C_AUTHN_WINNT,
-            RPC_C_AUTHZ_NONE,
-            None,
-            RPC_C_AUTHN_LEVEL_CALL,
-            RPC_C_IMP_LEVEL_IMPERSONATE,
-            None,
-            EOAC_NONE,
-        )?;
-
-        let language = BSTR::from("WQL");
-        let query = BSTR::from(format!("SELECT * FROM {class}"));
-        let flags = WBEM_FLAG_RETURN_IMMEDIATELY | WBEM_FLAG_FORWARD_ONLY;
-
-        let enumerator: IEnumWbemClassObject =
-            services.ExecNotificationQuery(&language, &query, flags, None)?;
-
-        mark_wmi_ready(shared);
-        crate::log::line(&format!("wmi {class}: subscribed"));
-
+        let mut ever_subscribed = false;
         loop {
-            let mut objects: [Option<IWbemClassObject>; 1] = [None];
-            let mut returned = 0u32;
-
-            // Blocks until the next event - no polling, no idle CPU.
-            let result = enumerator.Next(WBEM_INFINITE, &mut objects, &mut returned);
-            if result.is_err() || returned == 0 {
+            let attempt = subscribe_and_listen(shared, class, &mut ever_subscribed);
+            if let Err(error) = attempt {
+                if !ever_subscribed {
+                    return Err(error);
+                }
+                crate::log::line(&format!(
+                    "wmi {class}: resubscribe failed ({error}), retrying in 3s"
+                ));
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                continue;
+            }
+            if !ever_subscribed {
                 break;
             }
+            crate::log::line(&format!(
+                "wmi {class}: subscription ended (sleep/reset), re-subscribing in 2s"
+            ));
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    }
 
-            if let Some(object) = objects[0].take() {
-                handle_object(shared, class, &object);
-            }
+    Ok(())
+}
+
+unsafe fn subscribe_and_listen(
+    shared: &Arc<Shared>,
+    class: &str,
+    ever_subscribed: &mut bool,
+) -> windows::core::Result<()> {
+    let locator: IWbemLocator =
+        CoCreateInstance(&CLSID_WBEM_LOCATOR, None, CLSCTX_INPROC_SERVER)?;
+
+    let services: IWbemServices = locator.ConnectServer(
+        &BSTR::from(WMI_NAMESPACE),
+        &BSTR::new(),
+        &BSTR::new(),
+        &BSTR::new(),
+        0,
+        &BSTR::new(),
+        None,
+    )?;
+
+    // Without this the notification query comes back with access denied.
+    CoSetProxyBlanket(
+        &services,
+        RPC_C_AUTHN_WINNT,
+        RPC_C_AUTHZ_NONE,
+        None,
+        RPC_C_AUTHN_LEVEL_CALL,
+        RPC_C_IMP_LEVEL_IMPERSONATE,
+        None,
+        EOAC_NONE,
+    )?;
+
+    let language = BSTR::from("WQL");
+    let query = BSTR::from(format!("SELECT * FROM {class}"));
+    let flags = WBEM_FLAG_RETURN_IMMEDIATELY | WBEM_FLAG_FORWARD_ONLY;
+
+    let enumerator: IEnumWbemClassObject =
+        services.ExecNotificationQuery(&language, &query, flags, None)?;
+
+    *ever_subscribed = true;
+    mark_wmi_ready(shared);
+    crate::log::line(&format!("wmi {class}: subscribed"));
+
+    loop {
+        let mut objects: [Option<IWbemClassObject>; 1] = [None];
+        let mut returned = 0u32;
+
+        // Blocks until the next event - no polling, no idle CPU.
+        let result = enumerator.Next(WBEM_INFINITE, &mut objects, &mut returned);
+        if result.is_err() || returned == 0 {
+            break;
+        }
+
+        if let Some(object) = objects[0].take() {
+            handle_object(shared, class, &object);
         }
     }
 
