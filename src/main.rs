@@ -110,6 +110,7 @@ fn main() {
     touchpad::spawn(shared.clone());
     oemkeys::spawn(shared.clone());
     tray::spawn(shared.clone());
+    updater::spawn_auto_check(shared.clone());
     haptics::spawn(shared.clone());
     // Unified display switching (auto-apply or interactive popup notification).
     profiles::spawn(shared.clone());

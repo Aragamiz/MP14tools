@@ -45,6 +45,45 @@ struct GitHubRelease {
     body: String,
 }
 
+/// Background startup update check: waits briefly so startup stays instant,
+/// queries GitHub Releases if `auto_check_updates` is enabled, stores the
+/// outcome in `Shared`, and pops up an interactive notice if a newer release exists.
+pub fn spawn_auto_check(shared: std::sync::Arc<crate::state::Shared>) {
+    let _ = std::thread::Builder::new()
+        .name("auto-update-check".to_string())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let enabled = shared
+                .config
+                .read()
+                .map(|c| c.auto_check_updates)
+                .unwrap_or(true);
+            if !enabled {
+                return;
+            }
+            let res = check_latest(env!("CARGO_PKG_VERSION"));
+            if let Ok(ref info) = res {
+                crate::log::line(&format!(
+                    "updater: latest={}, newer={}",
+                    info.tag_name, info.is_newer
+                ));
+                if info.is_newer {
+                    let notice = crate::notice::Notice::new(
+                        format!(
+                            "MP14Tools 发现新版本 {}（发布于 {}）",
+                            info.tag_name, info.published_at
+                        ),
+                        "前往下载",
+                    );
+                    if crate::notice::ask(notice) == crate::notice::Choice::First {
+                        open_url(&info.html_url);
+                    }
+                }
+            }
+            shared.set_update_info(res);
+        });
+}
+
 /// Query GitHub Releases `/latest` and compare against `current_version`.
 pub fn check_latest(current_version: &str) -> Result<ReleaseInfo, String> {
     let path = format!("/repos/{REPO_OWNER}/{REPO_NAME}/releases/latest");

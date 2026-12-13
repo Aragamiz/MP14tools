@@ -1,10 +1,8 @@
-//! Toast-style feedback shown when a remap fires.
+//! Toast-style feedback shown when a remap or status event fires.
 //!
 //! A layered, click-through, non-activating window: it never takes focus and
-//! never intercepts clicks. Rounded corners come from a window region, and the
-//! whole lifetime - the hold and the fade - is driven by a single repeating
-//! `WM_TIMER`, so a banner cannot be left on screen: every tick either keeps it,
-//! dims it, or hides it.
+//! never intercepts clicks. Supports configurable hold duration, peak opacity,
+//! and animation style (`Fade`, `SlideFade`, `Instant`).
 
 use std::sync::{Mutex, OnceLock};
 
@@ -22,18 +20,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetClientRect, KillTimer, RegisterClassW,
     SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW,
     HWND_TOPMOST, LWA_ALPHA, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_ERASEBKGND, WM_PAINT, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_ERASEBKGND, WM_PAINT,
+    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-/// Repeating tick that drives both the hold and the fade. One timer for the
-/// whole lifetime of a banner: there is no state in which the window is on
-/// screen without a tick pending.
+use crate::config::{OsdAnimation, OsdConfig};
+
 const TIMER_TICK: usize = 0x4D01;
-/// Resolution of the countdown; [`FADE_MS`] is a multiple of it.
-const TICK_MS: u32 = 40;
-/// How long the banner takes to fade from fully opaque to invisible.
-const FADE_MS: u32 = 1_000;
+const TICK_MS: u32 = 20;
+const FADE_IN_MS: u32 = 140;
+const FADE_OUT_MS: u32 = 380;
 
 fn background() -> COLORREF {
     COLORREF(0x0026_2626)
@@ -48,18 +45,17 @@ struct Osd {
     font: windows::Win32::Graphics::Gdi::HFONT,
     brush: windows::Win32::Graphics::Gdi::HBRUSH,
     text: String,
+    peak_alpha: u8,
     alpha: u8,
-    /// Milliseconds since the current banner appeared.
+    animation: OsdAnimation,
+    target_x: i32,
+    target_y: i32,
+    slide_offset: i32,
     elapsed_ms: u32,
-    /// Hold time of the current banner, before the fade starts.
     hold_ms: u32,
     visible: bool,
 }
 
-// Safety: the OSD window and its GDI objects are only ever touched from the
-// shell thread that created them. The global below exists so `show` can be
-// called without threading a handle through the window procedure; it is never
-// accessed concurrently.
 unsafe impl Send for Osd {}
 
 static OSD: OnceLock<Mutex<Option<Osd>>> = OnceLock::new();
@@ -68,10 +64,9 @@ fn state() -> &'static Mutex<Option<Osd>> {
     OSD.get_or_init(|| Mutex::new(None))
 }
 
-/// Show `text` as a banner for `duration_ms`, then fade it out over
-/// [`FADE_MS`] and hide it. Must be called from the thread that owns the tray
-/// window, because the OSD window and its GDI objects live on that thread.
-pub fn show(text: &str, duration_ms: u32) {
+/// Show `text` according to `config` (duration, opacity, animation).
+/// Must be called from the shell thread that owns the tray window.
+pub fn show(text: &str, config: &OsdConfig) {
     let mut guard = match state().lock() {
         Ok(guard) => guard,
         Err(_) => return,
@@ -119,32 +114,50 @@ pub fn show(text: &str, duration_ms: u32) {
     let x = work_area.left + ((work_area.right - work_area.left) - width) / 2;
     let y = work_area.bottom - height - (28.0 * scale) as i32;
 
+    let peak_alpha = ((config.opacity_percent.clamp(20, 100) as u32) * 255 / 100) as u8;
+    let slide_offset = (16.0 * scale).round() as i32;
+
     osd.text = text.to_string();
-    osd.alpha = 255;
+    osd.peak_alpha = peak_alpha;
+    osd.animation = config.animation;
+    osd.target_x = x;
+    osd.target_y = y;
+    osd.slide_offset = slide_offset;
     osd.elapsed_ms = 0;
-    osd.hold_ms = duration_ms.max(TICK_MS);
+    osd.hold_ms = config.duration_ms.max(TICK_MS);
     osd.visible = true;
+
+    let (init_y, init_alpha) = match config.animation {
+        OsdAnimation::Instant => (y, peak_alpha),
+        OsdAnimation::Fade => (y, (peak_alpha / 4).max(16)),
+        OsdAnimation::SlideFade => (y + slide_offset, (peak_alpha / 4).max(16)),
+    };
+    osd.alpha = init_alpha;
 
     unsafe {
         let _ = SetWindowPos(
             osd.window,
             Some(HWND_TOPMOST),
             x,
-            y,
+            init_y,
             width,
             height,
             SWP_NOACTIVATE,
         );
 
-        // Region is owned by the window system once set - do not delete it.
-        let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, (14.0 * scale) as i32, (14.0 * scale) as i32);
+        let region = CreateRoundRectRgn(
+            0,
+            0,
+            width + 1,
+            height + 1,
+            (14.0 * scale) as i32,
+            (14.0 * scale) as i32,
+        );
         SetWindowRgn(osd.window, Some(region), true);
 
-        let _ = SetLayeredWindowAttributes(osd.window, COLORREF(0), 255, LWA_ALPHA);
+        let _ = SetLayeredWindowAttributes(osd.window, COLORREF(0), init_alpha, LWA_ALPHA);
         let _ = ShowWindow(osd.window, SW_SHOWNOACTIVATE);
         let _ = InvalidateRect(Some(osd.window), None, true);
-        // Re-arming the tick restarts the hold, and a banner that was already
-        // fading turns opaque again.
         SetTimer(Some(osd.window), TIMER_TICK, TICK_MS, None);
     }
 }
@@ -216,7 +229,12 @@ fn create() -> Option<Osd> {
             font,
             brush: CreateSolidBrush(background()),
             text: String::new(),
-            alpha: 255,
+            peak_alpha: 217,
+            alpha: 217,
+            animation: OsdAnimation::Fade,
+            target_x: 0,
+            target_y: 0,
+            slide_offset: 16,
             elapsed_ms: 0,
             hold_ms: crate::config::OSD_HOLD_DEFAULT_MS,
             visible: false,
@@ -235,7 +253,6 @@ unsafe extern "system" fn window_proc(
             paint(window);
             LRESULT(0)
         }
-        // We paint the whole client area ourselves.
         WM_ERASEBKGND => LRESULT(1),
         WM_TIMER => {
             on_timer(wparam.0);
@@ -310,39 +327,103 @@ unsafe fn on_timer(identifier: usize) {
         return;
     };
 
-    // A banner that is no longer visible must not keep the timer alive.
     if !osd.visible {
         let _ = KillTimer(Some(osd.window), TIMER_TICK);
         return;
     }
 
     osd.elapsed_ms = osd.elapsed_ms.saturating_add(TICK_MS);
-    if osd.elapsed_ms < osd.hold_ms {
-        return;
-    }
 
-    // Past the hold time the remaining milliseconds map straight onto alpha, so
-    // the fade takes exactly FADE_MS from opaque to invisible.
-    let faded = osd.elapsed_ms - osd.hold_ms;
-    let alpha = if faded >= FADE_MS {
-        0
-    } else {
-        ((FADE_MS - faded) * u32::from(u8::MAX) / FADE_MS) as u8
-    };
+    match osd.animation {
+        OsdAnimation::Instant => {
+            if osd.elapsed_ms >= osd.hold_ms {
+                hide_osd(osd);
+            }
+        }
+        OsdAnimation::Fade | OsdAnimation::SlideFade => {
+            let fade_in = if osd.hold_ms > FADE_IN_MS * 2 {
+                FADE_IN_MS
+            } else {
+                osd.hold_ms / 3
+            };
+            let is_slide = osd.animation == OsdAnimation::SlideFade;
 
-    if alpha == 0 {
-        let _ = KillTimer(Some(osd.window), TIMER_TICK);
-        let _ = SetLayeredWindowAttributes(osd.window, COLORREF(0), 0, LWA_ALPHA);
-        let _ = ShowWindow(osd.window, SW_HIDE);
-        osd.alpha = 0;
-        osd.visible = false;
-    } else {
-        osd.alpha = alpha;
-        let _ = SetLayeredWindowAttributes(osd.window, COLORREF(0), alpha, LWA_ALPHA);
+            if osd.elapsed_ms < fade_in && fade_in > 0 {
+                let t = (osd.elapsed_ms as f32 / fade_in as f32).clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - t) * (1.0 - t);
+                let alpha = ((osd.peak_alpha as f32) * ease).round() as u8;
+                osd.alpha = alpha;
+                let _ = SetLayeredWindowAttributes(osd.window, COLORREF(0), alpha, LWA_ALPHA);
+                if is_slide {
+                    let y = osd.target_y + ((osd.slide_offset as f32) * (1.0 - ease)).round() as i32;
+                    let _ = SetWindowPos(
+                        osd.window,
+                        None,
+                        osd.target_x,
+                        y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            } else if osd.elapsed_ms < osd.hold_ms {
+                if osd.alpha != osd.peak_alpha {
+                    osd.alpha = osd.peak_alpha;
+                    let _ =
+                        SetLayeredWindowAttributes(osd.window, COLORREF(0), osd.peak_alpha, LWA_ALPHA);
+                    if is_slide {
+                        let _ = SetWindowPos(
+                            osd.window,
+                            None,
+                            osd.target_x,
+                            osd.target_y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+            } else {
+                let faded = osd.elapsed_ms - osd.hold_ms;
+                if faded >= FADE_OUT_MS {
+                    hide_osd(osd);
+                } else {
+                    let t = (faded as f32 / FADE_OUT_MS as f32).clamp(0.0, 1.0);
+                    let remain = 1.0 - t;
+                    let alpha = ((osd.peak_alpha as f32) * remain).round() as u8;
+                    if alpha == 0 {
+                        hide_osd(osd);
+                    } else {
+                        osd.alpha = alpha;
+                        let _ =
+                            SetLayeredWindowAttributes(osd.window, COLORREF(0), alpha, LWA_ALPHA);
+                        if is_slide {
+                            let y = osd.target_y + ((osd.slide_offset as f32) * t).round() as i32;
+                            let _ = SetWindowPos(
+                                osd.window,
+                                None,
+                                osd.target_x,
+                                y,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
-/// Release the GDI objects. Called when the owning thread shuts down.
+unsafe fn hide_osd(osd: &mut Osd) {
+    let _ = KillTimer(Some(osd.window), TIMER_TICK);
+    let _ = SetLayeredWindowAttributes(osd.window, COLORREF(0), 0, LWA_ALPHA);
+    let _ = ShowWindow(osd.window, SW_HIDE);
+    osd.alpha = 0;
+    osd.visible = false;
+}
+
 pub fn dispose() {
     if let Ok(mut guard) = state().lock() {
         if let Some(osd) = guard.take() {

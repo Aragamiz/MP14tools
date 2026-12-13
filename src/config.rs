@@ -563,14 +563,30 @@ impl EfficiencyConfig {
     }
 }
 
+/// Animation style for the on-screen display banner.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OsdAnimation {
+    /// Smooth fade-in and fade-out.
+    #[default]
+    Fade,
+    /// Slide up from the bottom while fading in, then slide down while fading out.
+    SlideFade,
+    /// Appear and disappear immediately with no transition.
+    Instant,
+}
+
 /// On-screen display preferences.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct OsdConfig {
     pub enabled: bool,
-    /// How long the banner stays fully opaque. The fade-out that follows is a
-    /// fixed two seconds and is not configurable.
+    /// How long the banner stays visible before hiding/fading (ms).
     pub duration_ms: u32,
+    /// Peak opacity in percent (20–100).
+    pub opacity_percent: u8,
+    /// Transition animation style.
+    pub animation: OsdAnimation,
 }
 
 impl Default for OsdConfig {
@@ -578,22 +594,26 @@ impl Default for OsdConfig {
         Self {
             enabled: true,
             duration_ms: OSD_HOLD_DEFAULT_MS,
+            opacity_percent: 85,
+            animation: OsdAnimation::Fade,
         }
     }
 }
 
-/// Time the banner stays fully opaque before it starts fading.
-pub const OSD_HOLD_DEFAULT_MS: u32 = 5_000;
-/// Shortest and longest hold time a hand-edited file may ask for.
-pub const OSD_HOLD_RANGE: (u32, u32) = (1_000, 60_000);
+/// Time the banner stays visible before fading out.
+pub const OSD_HOLD_DEFAULT_MS: u32 = 2_000;
+/// Shortest and longest hold time allowed.
+pub const OSD_HOLD_RANGE: (u32, u32) = (300, 15_000);
+pub const OSD_OPACITY_RANGE: (u8, u8) = (20, 100);
 
 impl OsdConfig {
-    /// Keep the hold time in a range that cannot leave a banner on screen
-    /// forever.
     pub fn normalize(&mut self) {
         self.duration_ms = self
             .duration_ms
             .clamp(OSD_HOLD_RANGE.0, OSD_HOLD_RANGE.1);
+        self.opacity_percent = self
+            .opacity_percent
+            .clamp(OSD_OPACITY_RANGE.0, OSD_OPACITY_RANGE.1);
     }
 }
 
@@ -628,6 +648,7 @@ pub struct Config {
     pub log: LogConfig,
     pub start_with_windows: bool,
     pub show_tray_icon: bool,
+    pub auto_check_updates: bool,
     pub osd: OsdConfig,
     /// Official Xiaomi OSD takeover & built-in status OSD settings.
     pub oem_osd: OemOsdConfig,
@@ -647,6 +668,7 @@ impl Default for Config {
             log: LogConfig::default(),
             start_with_windows: false,
             show_tray_icon: true,
+            auto_check_updates: true,
             osd: OsdConfig::default(),
             oem_osd: OemOsdConfig::default(),
             efficiency: EfficiencyConfig::default(),

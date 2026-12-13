@@ -248,6 +248,13 @@ impl SettingsApp {
         ui.separator();
         ui.add_space(10.0);
 
+        let shared_update = self.shared.update_info();
+        let has_update = matches!(
+            self.update_result.as_ref().or(shared_update.as_ref()),
+            Some(Ok(info)) if info.is_newer
+        );
+        let about_label = if has_update { "关于 (新版本)" } else { "关于" };
+
         for (tab, label) in [
             (Tab::Touchpad, "触摸板"),
             (Tab::OemKeys, "OEM 按键"),
@@ -255,7 +262,7 @@ impl SettingsApp {
             (Tab::Power, "省电"),
             (Tab::Log, "日志"),
             (Tab::General, "通用"),
-            (Tab::About, "关于"),
+            (Tab::About, about_label),
         ] {
             if nav_item(ui, self.tab == tab, label).clicked() {
                 self.tab = tab;
@@ -514,12 +521,17 @@ impl SettingsApp {
                 hint_warn(ui, "尚未授权：请先点击上方「授权静默自动冻结」完成一次性 UAC 授权。");
             }
 
-            changed |= ui
-                .checkbox(
-                    &mut self.working.oem_osd.builtin_status_osd,
-                    "官方 OSD 冻结后，由本工具按官方设定显示状态 OSD（Fn+K / F7-F10 / 管家键 / 大小写 / Fn 锁 / 麦克风 / 背光）",
-                )
-                .changed();
+            ui.horizontal_wrapped(|ui| {
+                changed |= ui
+                    .checkbox(
+                        &mut self.working.oem_osd.builtin_status_osd,
+                        "官方 OSD 冻结后，由本工具按官方设定显示状态 OSD（Fn+K / F7-F10 / 管家键 / 大小写 / Fn 锁 / 麦克风 / 背光）",
+                    )
+                    .changed();
+                if ui.small_button("调整 OSD 时长 / 透明度 / 动画…").clicked() {
+                    self.tab = Tab::General;
+                }
+            });
 
             ui.add_space(4.0);
             status_row(
@@ -1610,21 +1622,84 @@ impl SettingsApp {
                 .changed();
 
             if self.working.osd.enabled {
-                let mut duration = self.working.osd.duration_ms as i32;
-                if ui
-                    .add(
-                        egui::Slider::new(
-                            &mut duration,
-                            config::OSD_HOLD_RANGE.0 as i32..=config::OSD_HOLD_RANGE.1 as i32,
-                        )
-                        .step_by(500.0)
-                        .text("OSD 停留时长 (ms)，之后 1 秒淡出"),
-                    )
-                    .changed()
-                {
-                    self.working.osd.duration_ms =
-                        (duration as u32).clamp(config::OSD_HOLD_RANGE.0, config::OSD_HOLD_RANGE.1);
-                    changed = true;
+                ui.add_space(6.0);
+                egui::Grid::new("osd-settings-grid")
+                    .num_columns(2)
+                    .spacing(egui::vec2(14.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.label("显示时长");
+                        let mut secs = (self.working.osd.duration_ms as f32 / 1000.0).clamp(
+                            config::OSD_HOLD_RANGE.0 as f32 / 1000.0,
+                            config::OSD_HOLD_RANGE.1 as f32 / 1000.0,
+                        );
+                        if ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut secs,
+                                    (config::OSD_HOLD_RANGE.0 as f32 / 1000.0)
+                                        ..=(config::OSD_HOLD_RANGE.1 as f32 / 1000.0),
+                                )
+                                .step_by(0.1)
+                                .suffix(" 秒"),
+                            )
+                            .changed()
+                        {
+                            self.working.osd.duration_ms = (secs * 1000.0).round() as u32;
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label("不透明度");
+                        let mut opacity = self.working.osd.opacity_percent as i32;
+                        if ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut opacity,
+                                    config::OSD_OPACITY_RANGE.0 as i32
+                                        ..=config::OSD_OPACITY_RANGE.1 as i32,
+                                )
+                                .suffix(" %"),
+                            )
+                            .changed()
+                        {
+                            self.working.osd.opacity_percent = opacity as u8;
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label("动画方式");
+                        let anim_text = match self.working.osd.animation {
+                            config::OsdAnimation::Fade => "淡入淡出（默认）",
+                            config::OsdAnimation::SlideFade => "上滑淡入 / 下滑淡出",
+                            config::OsdAnimation::Instant => "无动画（瞬显瞬隐）",
+                        };
+                        egui::ComboBox::from_id_salt("osd-animation")
+                            .selected_text(anim_text)
+                            .width(190.0)
+                            .show_ui(ui, |ui| {
+                                for (val, label) in [
+                                    (config::OsdAnimation::Fade, "淡入淡出（默认）"),
+                                    (config::OsdAnimation::SlideFade, "上滑淡入 / 下滑淡出"),
+                                    (config::OsdAnimation::Instant, "无动画（瞬显瞬隐）"),
+                                ] {
+                                    if ui
+                                        .selectable_label(self.working.osd.animation == val, label)
+                                        .clicked()
+                                        && self.working.osd.animation != val
+                                    {
+                                        self.working.osd.animation = val;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        ui.end_row();
+                    });
+
+                ui.add_space(6.0);
+                if ui.button("预览 OSD 效果").clicked() {
+                    self.save();
+                    self.shared
+                        .queue_osd("OSD 预览\n当前时长 · 透明度 · 动画效果".to_string());
                 }
             }
         });
@@ -1749,6 +1824,17 @@ impl SettingsApp {
         ui.add_space(CARD_GAP);
 
         card(ui, Some("检查更新（GitHub Releases）"), |ui| {
+            if ui
+                .checkbox(
+                    &mut self.working.auto_check_updates,
+                    "启动时自动检查 GitHub 最新版本（发现新版本时弹窗提醒）",
+                )
+                .changed()
+            {
+                self.mark_dirty();
+            }
+            ui.add_space(6.0);
+
             let checking = self.update_rx.is_some();
             ui.horizontal(|ui| {
                 if ui
@@ -1767,7 +1853,9 @@ impl SettingsApp {
                 hint(ui, "通过系统 WinHTTP 联网检查（自动遵循系统代理，不上传任何本地数据）。");
             });
 
-            if let Some(result) = &self.update_result {
+            let shared_update = self.shared.update_info();
+            let display_result = self.update_result.as_ref().or(shared_update.as_ref());
+            if let Some(result) = display_result {
                 ui.add_space(8.0);
                 match result {
                     Ok(info) => {

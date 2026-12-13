@@ -72,6 +72,8 @@ pub struct Shared {
     /// Text of the configuration file as last applied or written. Lets the
     /// watcher distinguish an external edit from our own save.
     pub config_text: Mutex<String>,
+    /// Last GitHub Releases check result (auto startup or manual check).
+    pub update_info: Mutex<Option<Result<crate::updater::ReleaseInfo, String>>>,
     /// Bumped only when a change came from *outside* the settings window.
     pub config_generation: AtomicU64,
     /// Wakes the UI thread out of its event loop.
@@ -109,6 +111,7 @@ impl Shared {
             stop_task_installed: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             config_text: Mutex::new(String::new()),
+            update_info: Mutex::new(None),
             config_generation: AtomicU64::new(0),
             wake_ui: Mutex::new(None),
         })
@@ -267,6 +270,17 @@ impl Shared {
             .lock()
             .map(|value| value.clone())
             .unwrap_or_default()
+    }
+
+    pub fn set_update_info(&self, info: Result<crate::updater::ReleaseInfo, String>) {
+        if let Ok(mut slot) = self.update_info.lock() {
+            *slot = Some(info);
+        }
+        self.wake_ui();
+    }
+
+    pub fn update_info(&self) -> Option<Result<crate::updater::ReleaseInfo, String>> {
+        self.update_info.lock().ok().and_then(|slot| slot.clone())
     }
 
     /// Apply a configuration that came from somewhere other than the settings

@@ -253,12 +253,12 @@ fn show_pending_osd() {
         return;
     };
 
-    let duration = shared
+    let osd_cfg = shared
         .config
         .read()
-        .map(|config| config.osd.duration_ms)
-        .unwrap_or(crate::config::OSD_HOLD_DEFAULT_MS);
-    crate::osd::show(&text, duration);
+        .map(|config| config.osd.clone())
+        .unwrap_or_default();
+    crate::osd::show(&text, &osd_cfg);
 }
 
 unsafe fn show_menu(window: HWND) {
