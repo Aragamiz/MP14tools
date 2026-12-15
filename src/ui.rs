@@ -1078,6 +1078,48 @@ impl SettingsApp {
                     });
             });
 
+            ui.add_space(6.0);
+            changed |= ui
+                .checkbox(
+                    &mut profiles.include_xiaomi_ec_saver,
+                    "将小米 EC 省电模式（Fn+K / 电脑管家「续航省电 0x0A」）也判定为节电模式",
+                )
+                .on_hover_text(
+                    "开启后，即使未打开 Windows 系统节电模式，只要通过 HID_EVENT20 捕获到小米 EC 进入「续航省电 (0x0A)」也会切入「节电模式」档",
+                )
+                .changed();
+
+            if profiles.include_xiaomi_ec_saver {
+                ui.indent("profile-xiaomi-ec-silent", |ui| {
+                    changed |= ui
+                        .checkbox(
+                            &mut profiles.xiaomi_ec_silent_as_saver,
+                            "同时将小米 EC「静谧 (0x02)」也视为节电模式",
+                        )
+                        .on_hover_text(
+                            "插电时切到「静谧」通常只为降低风扇噪音，默认不触发降刷关 HDR；勾选后也会切入「节电模式」档",
+                        )
+                        .changed();
+                });
+            }
+
+            ui.add_space(4.0);
+            let win_saver = crate::display::battery_saver_on().unwrap_or(false);
+            let xm_mode = self
+                .shared
+                .xiaomi_perf_mode
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let eff_saver = profiles.effective_saver(win_saver, xm_mode);
+            hint(
+                ui,
+                &format!(
+                    "当前节电判定：Windows {}   ·   小米 EC：{}   ·   综合结果：{}",
+                    if win_saver { "开" } else { "关" },
+                    crate::state::xiaomi_perf_mode_label(xm_mode),
+                    if eff_saver { "节电模式" } else { "非节电" }
+                ),
+            );
+
             ui.add_space(4.0);
             hint(
                 ui,
@@ -1275,6 +1317,38 @@ impl SettingsApp {
                                         }
                                     });
                                 }
+
+                                ui.add_space(4.0);
+                                changed |= ui
+                                    .checkbox(
+                                        &mut efficiency.include_xiaomi_ec_saver,
+                                        "将小米 EC「续航省电 (0x0A)」也纳入「节电模式开启时」判定",
+                                    )
+                                    .on_hover_text(
+                                        "未开 Windows 节电时，只要 Fn+K / 电脑管家切到小米 EC「续航省电」，也会视作节电模式开启",
+                                    )
+                                    .changed();
+                                if efficiency.include_xiaomi_ec_saver {
+                                    ui.indent("lpe-xiaomi-ec-silent", |ui| {
+                                        changed |= ui
+                                            .checkbox(
+                                                &mut efficiency.xiaomi_ec_silent_as_saver,
+                                                "同时将小米 EC「静谧 (0x02)」纳入节电判定",
+                                            )
+                                            .changed();
+                                    });
+                                }
+                                let xm_mode = self
+                                    .shared
+                                    .xiaomi_perf_mode
+                                    .load(std::sync::atomic::Ordering::Relaxed);
+                                hint(
+                                    ui,
+                                    &format!(
+                                        "当前小米 EC 模式：{}",
+                                        crate::state::xiaomi_perf_mode_label(xm_mode)
+                                    ),
+                                );
 
                                 let checked_count = efficiency.lpe_on_battery as u8
                                     + efficiency.lpe_on_battery_saver as u8

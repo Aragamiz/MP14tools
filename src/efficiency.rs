@@ -332,6 +332,8 @@ fn run(shared: Arc<Shared>) {
             prefer_lpe_bg,
             lpe_on_battery,
             lpe_on_saver,
+            include_xm_saver,
+            xm_silent_as_saver,
             lpe_on_dc_saving,
             lpe_on_below,
             lpe_threshold,
@@ -347,6 +349,8 @@ fn run(shared: Arc<Shared>) {
                 config.efficiency.prefer_lpe_for_background,
                 config.efficiency.lpe_on_battery,
                 config.efficiency.lpe_on_battery_saver,
+                config.efficiency.include_xiaomi_ec_saver,
+                config.efficiency.xiaomi_ec_silent_as_saver,
                 config.efficiency.lpe_on_dc_power_saving,
                 config.efficiency.lpe_on_battery_below,
                 config.efficiency.lpe_battery_threshold,
@@ -361,6 +365,8 @@ fn run(shared: Arc<Shared>) {
                 false,
                 false,
                 false,
+                false,
+                true,
                 false,
                 false,
                 false,
@@ -396,6 +402,9 @@ fn run(shared: Arc<Shared>) {
             let xm_mode = shared
                 .xiaomi_perf_mode
                 .load(std::sync::atomic::Ordering::Relaxed);
+            let win_saver = crate::display::battery_saver_on().unwrap_or(false);
+            let saver_for_lpe = win_saver
+                || (include_xm_saver && crate::state::is_xiaomi_ec_saver(xm_mode, xm_silent_as_saver));
             let xm_power_saving = matches!(xm_mode, 0x0A | 0x02);
             let lpe_active = prefer_lpe_bg
                 && evaluate_lpe_conditions(
@@ -406,7 +415,7 @@ fn run(shared: Arc<Shared>) {
                     lpe_threshold,
                     lpe_match_all,
                     on_battery,
-                    crate::display::battery_saver_on().unwrap_or(false),
+                    saver_for_lpe,
                     xm_power_saving,
                     crate::display::battery_percent(),
                 );

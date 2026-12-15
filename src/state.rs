@@ -418,3 +418,38 @@ pub fn mark_wmi_ready(shared: &Arc<Shared>) {
         crate::log::line("WMI event subscription active");
     }
 }
+
+/// Human-readable Chinese label for a Xiaomi EC performance mode byte from `01-16-XX`.
+pub fn xiaomi_perf_mode_label(mode: u8) -> &'static str {
+    match mode {
+        0x0A => "续航省电 (0x0A)",
+        0x02 => "静谧 (0x02)",
+        0x09 => "智能 (0x09)",
+        0x03 => "极速 (0x03)",
+        0x04 => "狂暴 (0x04)",
+        0 => "尚未捕获（按 Fn+K 或切一次管家模式后自动同步）",
+        _ => "未知 EC 模式",
+    }
+}
+
+/// Returns `true` when `mode` counts as Xiaomi EC power-saving mode.
+pub fn is_xiaomi_ec_saver(mode: u8, include_silent: bool) -> bool {
+    mode == 0x0A || (include_silent && mode == 0x02)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_xiaomi_ec_saver, xiaomi_perf_mode_label};
+
+    #[test]
+    fn recognizes_xiaomi_ec_saver_modes() {
+        assert!(!is_xiaomi_ec_saver(0x00, false));
+        assert!(is_xiaomi_ec_saver(0x0A, false));
+        assert!(!is_xiaomi_ec_saver(0x02, false));
+        assert!(is_xiaomi_ec_saver(0x02, true));
+        assert!(!is_xiaomi_ec_saver(0x09, true));
+        assert!(!is_xiaomi_ec_saver(0x03, true));
+        assert!(!is_xiaomi_ec_saver(0x04, true));
+        assert_eq!(xiaomi_perf_mode_label(0x0A), "续航省电 (0x0A)");
+    }
+}

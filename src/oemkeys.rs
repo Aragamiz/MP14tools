@@ -163,9 +163,17 @@ unsafe fn handle_object(shared: &Arc<Shared>, class: &str, object: &IWbemClassOb
 
     let report_hex = to_hex(&report);
     if report.len() >= 3 && report[0] == 0x01 && report[1] == 0x16 {
-        shared
+        let prev = shared
             .xiaomi_perf_mode
-            .store(report[2], std::sync::atomic::Ordering::Relaxed);
+            .swap(report[2], std::sync::atomic::Ordering::Relaxed);
+        if prev != report[2] {
+            crate::log::line(&format!(
+                "oemkeys: Xiaomi EC perf mode -> 0x{:02X} ({})",
+                report[2],
+                crate::state::xiaomi_perf_mode_label(report[2])
+            ));
+            crate::profiles::request(crate::profiles::WakeReason::PowerChange);
+        }
     }
     crate::log::line(&format!("wmi {class}: active={active:?} report={report_hex}"));
     shared.set_last_oem_event(format!("{class} | Active={active:?} | {report_hex}"));

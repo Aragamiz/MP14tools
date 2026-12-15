@@ -149,7 +149,11 @@ fn run(shared: Arc<Shared>, receiver: Receiver<WakeReason>) {
         };
 
         let on_ac = !battery;
-        let saver_on = display::battery_saver_on().unwrap_or(false);
+        let win_saver_on = display::battery_saver_on().unwrap_or(false);
+        let xm_mode = shared
+            .xiaomi_perf_mode
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let saver_on = config.effective_saver(win_saver_on, xm_mode);
         let (profile, name) = config.select(on_ac, saver_on);
 
         let state_changed = match &applied {
@@ -166,7 +170,7 @@ fn run(shared: Arc<Shared>, receiver: Receiver<WakeReason>) {
 
         if state_changed || manual || resume {
             crate::log::line(&format!(
-                "profiles: {name} (AC={on_ac}, battery saver={saver_on}, action={:?}, manual={manual}, resume={resume})",
+                "profiles: {name} (AC={on_ac}, win_saver={win_saver_on}, ec=0x{xm_mode:02X}, saver={saver_on}, action={:?}, manual={manual}, resume={resume})",
                 config.action
             ));
             let written = evaluate(

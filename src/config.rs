@@ -431,6 +431,10 @@ pub enum ProfileSwitchAction {
     Notify,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Refresh-rate / HDR profiles for the built-in panel, and how transitions are applied.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -449,6 +453,14 @@ pub struct ProfilesConfig {
     /// Only enter `high` while plugged in. Guards against running 120 Hz + HDR
     /// on battery just because battery saver happens to be off.
     pub high_only_on_ac: bool,
+    /// Also treat Xiaomi EC power-saving performance mode (`0x0A` 续航省电 via
+    /// `HID_EVENT20` `01-16-0A`) as Battery Saver for display profile selection.
+    #[serde(default = "default_true")]
+    pub include_xiaomi_ec_saver: bool,
+    /// When [`Self::include_xiaomi_ec_saver`] is enabled, also treat Xiaomi EC
+    /// Silent mode (`0x02` 静谧) as Battery Saver.
+    #[serde(default)]
+    pub xiaomi_ec_silent_as_saver: bool,
     /// How often the power source and the battery-saver flag are polled.
     /// `GetSystemPowerStatus` reads a handful of bytes, so a short interval is
     /// cheap; power broadcasts also wake the thread immediately.
@@ -469,6 +481,8 @@ impl Default for ProfilesConfig {
             medium: Profile::default(),
             eco: Profile::default(),
             high_only_on_ac: true,
+            include_xiaomi_ec_saver: true,
+            xiaomi_ec_silent_as_saver: false,
             poll_ms: 2000,
         }
     }
@@ -480,6 +494,13 @@ impl ProfilesConfig {
         self.medium.normalize();
         self.eco.normalize();
         self.poll_ms = self.poll_ms.clamp(500, 60000);
+    }
+
+    /// Combine Windows Battery Saver with optional Xiaomi EC power-saving detection.
+    pub fn effective_saver(&self, win_saver: bool, xm_perf_mode: u8) -> bool {
+        win_saver
+            || (self.include_xiaomi_ec_saver
+                && crate::state::is_xiaomi_ec_saver(xm_perf_mode, self.xiaomi_ec_silent_as_saver))
     }
 
     /// The profile for the current state, with its name for the log and the UI.
@@ -622,6 +643,14 @@ pub struct EfficiencyConfig {
     /// false, LPE preference is always active while enabled.
     pub lpe_on_battery: bool,
     pub lpe_on_battery_saver: bool,
+    /// Also treat Xiaomi EC power-saving mode (`0x0A` 续航省电) as Battery Saver
+    /// when evaluating `lpe_on_battery_saver`.
+    #[serde(default = "default_true")]
+    pub include_xiaomi_ec_saver: bool,
+    /// When [`Self::include_xiaomi_ec_saver`] is enabled, also treat Xiaomi EC
+    /// Silent mode (`0x02` 静谧) as Battery Saver.
+    #[serde(default)]
+    pub xiaomi_ec_silent_as_saver: bool,
     /// Dual-mode condition: unplugged (on battery) AND in power-saving mode
     /// (Windows Battery Saver OR Xiaomi EC Battery/Silent mode).
     pub lpe_on_dc_power_saving: bool,
@@ -650,6 +679,8 @@ impl Default for EfficiencyConfig {
             prefer_lpe_for_background: false,
             lpe_on_battery: false,
             lpe_on_battery_saver: false,
+            include_xiaomi_ec_saver: true,
+            xiaomi_ec_silent_as_saver: false,
             lpe_on_dc_power_saving: false,
             lpe_on_battery_below: false,
             lpe_battery_threshold: 50,
@@ -1097,11 +1128,26 @@ mod tests {
         assert_eq!(profiles.select(true, true).1, "eco");
         assert_eq!(profiles.select(false, true).1, "eco");
 
+        assert!(profiles.effective_saver(false, 0x0A));
+        assert!(!profiles.effective_saver(false, 0x02));
+        assert!(!profiles.effective_saver(false, 0x09));
+
         let profiles = ProfilesConfig {
             high_only_on_ac: false,
+            xiaomi_ec_silent_as_saver: true,
             ..ProfilesConfig::default()
         };
         assert_eq!(profiles.select(false, false).1, "high");
+        assert!(profiles.effective_saver(false, 0x02));
+
+        let disabled_ec = ProfilesConfig {
+            include_xiaomi_ec_saver: false,
+            xiaomi_ec_silent_as_saver: true,
+            ..ProfilesConfig::default()
+        };
+        assert!(!disabled_ec.effective_saver(false, 0x0A));
+        assert!(!disabled_ec.effective_saver(false, 0x02));
+        assert!(disabled_ec.effective_saver(true, 0x00));
     }
 
     #[test]
