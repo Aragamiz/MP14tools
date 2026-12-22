@@ -632,34 +632,24 @@ pub struct EfficiencyConfig {
     /// Master switch for the unified efficiency & core scheduling engine.
     pub enabled: bool,
     /// Enable automatic Windows 11 Efficiency Mode (EcoQoS) for background
-    /// windowed processes.
+    /// windowed processes (defaults to E-core `CpuSets` preference).
     pub eco_qos_enabled: bool,
-    /// Only run efficiency & core scheduling while the machine is on battery.
-    pub only_on_battery: bool,
-    /// Also set `SetProcessDefaultCpuSets` to LPE cores for every background
-    /// windowed process throttled by EcoQoS (restored when returning to foreground).
+    /// Keep background EcoQoS (with E-core preference) active while plugged in
+    /// on AC. When `false`, MP14Tools does not manage background EcoQoS on AC.
+    #[serde(default = "default_true")]
+    pub eco_qos_on_ac: bool,
+    /// When on battery, upgrade background EcoQoS processes from E cores to
+    /// LPE cores (`SetProcessDefaultCpuSets`) whenever any checked trigger
+    /// condition below is satisfied (or always on battery if none are checked).
     pub prefer_lpe_for_background: bool,
-    /// Coexisting conditions for `prefer_lpe_for_background`. When all are
-    /// false, LPE preference is always active while enabled.
+    /// Battery-only OR conditions for `prefer_lpe_for_background`.
     pub lpe_on_battery: bool,
     pub lpe_on_battery_saver: bool,
-    /// Also treat Xiaomi EC power-saving mode (`0x0A` 续航省电) as Battery Saver
-    /// when evaluating `lpe_on_battery_saver`.
-    #[serde(default = "default_true")]
-    pub include_xiaomi_ec_saver: bool,
-    /// When [`Self::include_xiaomi_ec_saver`] is enabled, also treat Xiaomi EC
-    /// Silent mode (`0x02` 静谧) as Battery Saver.
-    #[serde(default)]
-    pub xiaomi_ec_silent_as_saver: bool,
-    /// Dual-mode condition: unplugged (on battery) AND in power-saving mode
-    /// (Windows Battery Saver OR Xiaomi EC Battery/Silent mode).
+    /// Unplugged + Xiaomi EC Long Battery Life (`0x0A` 续航省电).
     pub lpe_on_dc_power_saving: bool,
     pub lpe_on_battery_below: bool,
     /// Battery percentage threshold used when `lpe_on_battery_below` is true.
     pub lpe_battery_threshold: u8,
-    /// When multiple LPE conditions are checked: `false` = any checked condition
-    /// triggers (OR), `true` = all checked conditions must hold (AND).
-    pub lpe_match_all: bool,
     /// Process names that are never touched (case-insensitive, ".exe"
     /// optional).
     pub ignore: Vec<String>,
@@ -675,16 +665,13 @@ impl Default for EfficiencyConfig {
         Self {
             enabled: true,
             eco_qos_enabled: true,
-            only_on_battery: false,
+            eco_qos_on_ac: true,
             prefer_lpe_for_background: false,
             lpe_on_battery: false,
             lpe_on_battery_saver: false,
-            include_xiaomi_ec_saver: true,
-            xiaomi_ec_silent_as_saver: false,
             lpe_on_dc_power_saving: false,
             lpe_on_battery_below: false,
             lpe_battery_threshold: 50,
-            lpe_match_all: false,
             ignore: Vec::new(),
             interval_ms: 2000,
             core_rules: Vec::new(),

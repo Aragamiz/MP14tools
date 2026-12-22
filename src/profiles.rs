@@ -150,9 +150,18 @@ fn run(shared: Arc<Shared>, receiver: Receiver<WakeReason>) {
 
         let on_ac = !battery;
         let win_saver_on = display::battery_saver_on().unwrap_or(false);
-        let xm_mode = shared
+        let raw_xm_mode = shared
             .xiaomi_perf_mode
             .load(std::sync::atomic::Ordering::Relaxed);
+        let xm_mode = crate::state::effective_xiaomi_perf_mode(raw_xm_mode, battery);
+        if xm_mode != raw_xm_mode {
+            let _ = shared.xiaomi_perf_mode.compare_exchange(
+                raw_xm_mode,
+                xm_mode,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
         let saver_on = config.effective_saver(win_saver_on, xm_mode);
         let (profile, name) = config.select(on_ac, saver_on);
 

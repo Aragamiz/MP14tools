@@ -303,11 +303,11 @@ fn core_bound() -> &'static Mutex<HashMap<u32, (CoreGroup, CoreBindMode)>> {
     BOUND.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Background windowed pids currently given LPE-core CpuSets preference by
-/// `prefer_lpe_for_background`.
-fn lpe_bg_bound() -> &'static Mutex<HashSet<u32>> {
-    static BG: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
-    BG.get_or_init(|| Mutex::new(HashSet::new()))
+/// Background windowed pids currently given E-core or LPE-core `CpuSets`
+/// preference by `sweep_eco_qos`: `pid -> CoreGroup`.
+fn bg_core_bound() -> &'static Mutex<HashMap<u32, CoreGroup>> {
+    static BG: OnceLock<Mutex<HashMap<u32, CoreGroup>>> = OnceLock::new();
+    BG.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Start the watcher thread.
@@ -324,20 +324,18 @@ pub fn spawn(shared: Arc<Shared>) {
 fn run(shared: Arc<Shared>) {
     let mut active = false;
     let mut eco_active = false;
+    let mut prev_target_code: u8 = 0;
     loop {
         let (
             enabled,
             eco_qos_enabled,
-            only_battery,
+            eco_qos_on_ac,
             prefer_lpe_bg,
             lpe_on_battery,
             lpe_on_saver,
-            include_xm_saver,
-            xm_silent_as_saver,
             lpe_on_dc_saving,
             lpe_on_below,
             lpe_threshold,
-            lpe_match_all,
             interval_ms,
             ignore,
             core_rules,
@@ -345,16 +343,13 @@ fn run(shared: Arc<Shared>) {
             Ok(config) => (
                 config.efficiency.enabled,
                 config.efficiency.eco_qos_enabled,
-                config.efficiency.only_on_battery,
+                config.efficiency.eco_qos_on_ac,
                 config.efficiency.prefer_lpe_for_background,
                 config.efficiency.lpe_on_battery,
                 config.efficiency.lpe_on_battery_saver,
-                config.efficiency.include_xiaomi_ec_saver,
-                config.efficiency.xiaomi_ec_silent_as_saver,
                 config.efficiency.lpe_on_dc_power_saving,
                 config.efficiency.lpe_on_battery_below,
                 config.efficiency.lpe_battery_threshold,
-                config.efficiency.lpe_match_all,
                 config.efficiency.interval_ms,
                 config.efficiency.ignore.clone(),
                 config.efficiency.core_rules.clone(),
@@ -362,16 +357,13 @@ fn run(shared: Arc<Shared>) {
             Err(_) => (
                 false,
                 true,
-                false,
-                false,
-                false,
-                false,
                 true,
                 false,
                 false,
                 false,
-                50,
                 false,
+                false,
+                50,
                 2000,
                 Vec::new(),
                 Vec::new(),
@@ -380,17 +372,18 @@ fn run(shared: Arc<Shared>) {
 
         std::thread::sleep(Duration::from_millis(interval_ms as u64));
 
-        let on_battery = crate::display::on_battery().unwrap_or(false);
-        if !enabled || (only_battery && !on_battery) {
+        if !enabled {
             if active {
                 active = false;
                 eco_active = false;
+                prev_target_code = 0;
                 let restored = clear_throttled();
                 crate::log::line(&format!(
                     "efficiency: stopped, restored {restored} process(es)"
                 ));
             }
             shared.set_efficiency_count(0);
+            shared.set_eco_bg_target(0);
             shared.set_core_rule_count(0);
             continue;
         }
@@ -398,14 +391,26 @@ fn run(shared: Arc<Shared>) {
         let (core_count, p_core_pids, all_rule_pids) = sweep_core_rules(&core_rules);
         shared.set_core_rule_count(core_count);
 
-        if eco_qos_enabled {
-            let xm_mode = shared
+        let on_battery = crate::display::on_battery().unwrap_or(false);
+        let run_eco_now = eco_qos_enabled && (on_battery || eco_qos_on_ac);
+
+        if run_eco_now {
+            let raw_xm_mode = shared
                 .xiaomi_perf_mode
                 .load(std::sync::atomic::Ordering::Relaxed);
+            let xm_mode = crate::state::effective_xiaomi_perf_mode(raw_xm_mode, on_battery);
+            if xm_mode != raw_xm_mode {
+                let _ = shared.xiaomi_perf_mode.compare_exchange(
+                    raw_xm_mode,
+                    xm_mode,
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
             let win_saver = crate::display::battery_saver_on().unwrap_or(false);
-            let saver_for_lpe = win_saver
-                || (include_xm_saver && crate::state::is_xiaomi_ec_saver(xm_mode, xm_silent_as_saver));
-            let xm_power_saving = matches!(xm_mode, 0x0A | 0x02);
+            let xm_dc_eco = on_battery && xm_mode == 0x0A;
+            let battery_pct = crate::display::battery_percent();
+
             let lpe_active = prefer_lpe_bg
                 && evaluate_lpe_conditions(
                     lpe_on_battery,
@@ -413,26 +418,49 @@ fn run(shared: Arc<Shared>) {
                     lpe_on_dc_saving,
                     lpe_on_below,
                     lpe_threshold,
-                    lpe_match_all,
                     on_battery,
-                    saver_for_lpe,
-                    xm_power_saving,
-                    crate::display::battery_percent(),
+                    win_saver,
+                    xm_dc_eco,
+                    battery_pct,
                 );
 
+            let topo = CpuTopology::detect();
+            let (target_group, target_code) = if lpe_active && !topo.lpe_ids.is_empty() {
+                (Some(CoreGroup::Lpe), 2u8)
+            } else if !topo.e_ids.is_empty() {
+                (Some(CoreGroup::E), 1u8)
+            } else {
+                (None, 3u8)
+            };
+
+            if target_code != prev_target_code {
+                prev_target_code = target_code;
+                let label = match target_code {
+                    1 => "E cores",
+                    2 => "LPE cores",
+                    _ => "EcoQoS only",
+                };
+                crate::log::line(&format!(
+                    "efficiency: background target -> {label} (battery={on_battery}, win_saver={win_saver}, ec=0x{xm_mode:02X}, pct={battery_pct:?})"
+                ));
+            }
+
             let ignore: HashSet<String> = ignore.iter().map(|name| key_of(name)).collect();
-            let count = sweep_eco_qos(&ignore, &p_core_pids, &all_rule_pids, lpe_active);
+            let count = sweep_eco_qos(&ignore, &p_core_pids, &all_rule_pids, target_group);
             shared.set_efficiency_count(count);
+            shared.set_eco_bg_target(target_code);
             eco_active = true;
         } else {
-            if eco_active {
+            if eco_active || prev_target_code != 0 {
                 eco_active = false;
+                prev_target_code = 0;
                 let restored = clear_eco_qos_only(&all_rule_pids);
                 crate::log::line(&format!(
-                    "efficiency: EcoQoS disabled, restored {restored} process(es)"
+                    "efficiency: background EcoQoS paused (enabled={eco_qos_enabled}, battery={on_battery}, on_ac={eco_qos_on_ac}), restored {restored} process(es)"
                 ));
             }
             shared.set_efficiency_count(0);
+            shared.set_eco_bg_target(0);
         }
 
         if !active {
@@ -653,7 +681,7 @@ fn sweep_core_rules(rules: &[CoreRule]) -> (usize, HashSet<u32>, HashSet<u32>) {
         .collect();
 
     if active_rules.is_empty() {
-        clear_core_bound();
+        clear_explicit_core_rules();
         return (0, HashSet::new(), HashSet::new());
     }
 
@@ -798,7 +826,9 @@ fn restore_core_binding(pid: u32, prev_mode: CoreBindMode, all_mask: usize) {
     }
 }
 
-fn clear_core_bound() -> usize {
+/// Restore only explicit per-process `CoreRule` bindings without disturbing
+/// background LPE `CpuSets` managed by `sweep_eco_qos`.
+fn clear_explicit_core_rules() -> usize {
     let all_mask = CpuTopology::detect().all_mask;
     let mut restored = 0;
     if let Ok(mut guard) = core_bound().lock() {
@@ -807,8 +837,14 @@ fn clear_core_bound() -> usize {
             restored += 1;
         }
     }
-    if let Ok(mut bg) = lpe_bg_bound().lock() {
-        for pid in bg.drain() {
+    restored
+}
+
+fn clear_core_bound() -> usize {
+    let all_mask = CpuTopology::detect().all_mask;
+    let mut restored = clear_explicit_core_rules();
+    if let Ok(mut bg) = bg_core_bound().lock() {
+        for (pid, _) in bg.drain() {
             restore_core_binding(pid, CoreBindMode::Prefer, all_mask);
             restored += 1;
         }
@@ -818,13 +854,13 @@ fn clear_core_bound() -> usize {
 
 /// One EcoQoS pass: throttle background windowed processes, skipping foreground,
 /// ignored processes, system processes, and P-core-assigned processes.
-/// When `prefer_lpe_bg` is enabled, also applies LPE-core `CpuSets` preference
-/// to throttled background processes that do not have an explicit `CoreRule`.
+/// When `target_group` is `Some(E | Lpe)`, applies `CpuSets` soft preference
+/// to that core group and updates seamlessly when the target switches (E <-> LPE).
 fn sweep_eco_qos(
     ignore: &HashSet<String>,
     p_exempt: &HashSet<u32>,
     all_rule_pids: &HashSet<u32>,
-    prefer_lpe_bg: bool,
+    target_group: Option<CoreGroup>,
 ) -> usize {
     let foreground = foreground_pid();
     let mut wanted: Vec<u32> = Vec::new();
@@ -850,24 +886,24 @@ fn sweep_eco_qos(
         }
     }
 
-    // Apply or restore LPE-core preference for background windowed processes.
+    // Apply, switch (E <-> LPE), or restore CpuSets preference for background processes.
     let topo = CpuTopology::detect();
-    if let Ok(mut bg) = lpe_bg_bound().lock() {
-        let mut next_bg = HashSet::new();
-        if prefer_lpe_bg && !topo.lpe_ids.is_empty() {
+    if let Ok(mut bg) = bg_core_bound().lock() {
+        let mut next_bg: HashMap<u32, CoreGroup> = HashMap::new();
+        if let Some(group) = target_group {
             for &pid in &applied {
                 if all_rule_pids.contains(&pid) {
                     continue;
                 }
-                if bg.contains(&pid)
-                    || apply_core_binding(pid, CoreGroup::Lpe, CoreBindMode::Prefer, topo)
+                if bg.get(&pid) == Some(&group)
+                    || apply_core_binding(pid, group, CoreBindMode::Prefer, topo)
                 {
-                    next_bg.insert(pid);
+                    next_bg.insert(pid, group);
                 }
             }
         }
-        for &pid in bg.iter() {
-            if !next_bg.contains(&pid) && !all_rule_pids.contains(&pid) {
+        for (&pid, _) in bg.iter() {
+            if !next_bg.contains_key(&pid) && !all_rule_pids.contains(&pid) {
                 restore_core_binding(pid, CoreBindMode::Prefer, topo.all_mask);
             }
         }
@@ -887,13 +923,13 @@ fn sweep_eco_qos(
     }
 }
 
-/// Restore EcoQoS throttling and background LPE preferences without touching
+/// Restore EcoQoS throttling and background E/LPE preferences without touching
 /// explicit per-process core rules.
 fn clear_eco_qos_only(all_rule_pids: &HashSet<u32>) -> usize {
     let all_mask = CpuTopology::detect().all_mask;
     let mut restored = 0;
-    if let Ok(mut bg) = lpe_bg_bound().lock() {
-        for pid in bg.drain() {
+    if let Ok(mut bg) = bg_core_bound().lock() {
+        for (pid, _) in bg.drain() {
             if !all_rule_pids.contains(&pid) {
                 restore_core_binding(pid, CoreBindMode::Prefer, all_mask);
             }
@@ -930,7 +966,13 @@ fn set_throttle(pid: u32, on: bool) -> bool {
         };
         let state = PROCESS_POWER_THROTTLING_STATE {
             Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            // Passing 0/0 returns scheduling control to Windows default policy
+            // instead of pinning the process to explicit HighQoS (1/0).
+            ControlMask: if on {
+                PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            } else {
+                0
+            },
             StateMask: if on {
                 PROCESS_POWER_THROTTLING_EXECUTION_SPEED
             } else {
@@ -1010,6 +1052,8 @@ fn key_of(name: &str) -> String {
         .unwrap_or(lower)
 }
 
+/// Battery-only OR evaluation for upgrading background EcoQoS processes from
+/// E cores to LPE cores. Never triggers while plugged in (`!is_on_battery`).
 #[allow(clippy::too_many_arguments)]
 fn evaluate_lpe_conditions(
     on_battery_cond: bool,
@@ -1017,21 +1061,23 @@ fn evaluate_lpe_conditions(
     on_dc_saving_cond: bool,
     on_below_cond: bool,
     threshold: u8,
-    match_all: bool,
     is_on_battery: bool,
-    is_saver_on: bool,
-    is_xiaomi_saving: bool,
+    is_win_saver_on: bool,
+    is_xiaomi_dc_eco: bool,
     battery_pct: Option<u8>,
 ) -> bool {
+    if !is_on_battery {
+        return false;
+    }
     let mut results = Vec::with_capacity(4);
     if on_battery_cond {
-        results.push(is_on_battery);
+        results.push(true);
     }
     if on_saver_cond {
-        results.push(is_saver_on);
+        results.push(is_win_saver_on);
     }
     if on_dc_saving_cond {
-        results.push(is_on_battery && (is_saver_on || is_xiaomi_saving));
+        results.push(is_xiaomi_dc_eco);
     }
     if on_below_cond {
         results.push(battery_pct.map(|p| p <= threshold).unwrap_or(false));
@@ -1039,11 +1085,7 @@ fn evaluate_lpe_conditions(
     if results.is_empty() {
         return true;
     }
-    if match_all {
-        results.into_iter().all(|v| v)
-    } else {
-        results.into_iter().any(|v| v)
-    }
+    results.into_iter().any(|v| v)
 }
 
 #[cfg(test)]
@@ -1052,21 +1094,19 @@ mod tests {
     use crate::config::CoreGroup;
 
     #[test]
-    fn coexisting_lpe_conditions_support_or_and_modes() {
-        // No condition checked -> always active
-        assert!(evaluate_lpe_conditions(false, false, false, false, 50, false, false, false, false, Some(90)));
-        // OR mode: battery saver OR charge <= 40%
-        assert!(evaluate_lpe_conditions(false, true, false, true, 40, false, true, false, false, Some(35)));
-        assert!(evaluate_lpe_conditions(false, true, false, true, 40, false, false, true, false, Some(90)));
-        assert!(!evaluate_lpe_conditions(false, true, false, true, 40, false, true, false, false, Some(60)));
-        // AND mode: on battery AND charge <= 40%
-        assert!(!evaluate_lpe_conditions(true, false, false, true, 40, true, false, false, false, Some(30)));
-        assert!(evaluate_lpe_conditions(true, false, false, true, 40, true, true, false, false, Some(30)));
-        // Dual mode: unplugged + power-saving (Windows saver OR Xiaomi 0x0A/0x02)
-        assert!(!evaluate_lpe_conditions(false, false, true, false, 50, false, false, true, true, Some(80)));
-        assert!(!evaluate_lpe_conditions(false, false, true, false, 50, false, true, false, false, Some(80)));
-        assert!(evaluate_lpe_conditions(false, false, true, false, 50, false, true, true, false, Some(80)));
-        assert!(evaluate_lpe_conditions(false, false, true, false, 50, false, true, false, true, Some(80)));
+    fn lpe_conditions_only_trigger_on_battery_with_or_logic() {
+        // On AC: NEVER triggers forced LPE even when saver/threshold would match.
+        assert!(!evaluate_lpe_conditions(true, true, true, true, 50, false, true, true, Some(10)));
+        assert!(!evaluate_lpe_conditions(false, false, false, false, 50, false, false, false, Some(90)));
+        // On battery with no condition checked -> always active on battery.
+        assert!(evaluate_lpe_conditions(false, false, false, false, 50, true, false, false, Some(90)));
+        // OR logic on battery: saver OR Xiaomi DC eco OR charge <= 30%.
+        assert!(!evaluate_lpe_conditions(false, true, true, true, 30, true, false, false, Some(75)));
+        assert!(evaluate_lpe_conditions(false, true, true, true, 30, true, true, false, Some(75)));
+        assert!(evaluate_lpe_conditions(false, true, true, true, 30, true, false, true, Some(75)));
+        assert!(evaluate_lpe_conditions(false, true, true, true, 30, true, false, false, Some(30)));
+        // Battery-always checkbox triggers immediately when unplugged.
+        assert!(evaluate_lpe_conditions(true, false, false, false, 30, true, false, false, Some(95)));
     }
 
     #[test]

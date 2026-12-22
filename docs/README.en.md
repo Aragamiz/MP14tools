@@ -10,11 +10,11 @@
 
 Touchpad Deep-Press & Haptics · Official `OSDUtility` Takeover & Dual-Line Status OSD · OEM Key Workbench · Dedicated Display Gamut Switcher (HDR-Locked) · Unified Display Switching · Windows 11 EcoQoS & Hybrid-Core Scheduling · Built-in `NTAG5332` NFC Tag Reader/Writer
 
-[**Releases**](https://github.com/Aragamiz/MP14tools/releases) · [**v0.9.6 Release Notes**](./releases/v0.9.6.md) · [**Build Report**](./BUILD-REPORT.md) · [**Issues**](https://github.com/Aragamiz/MP14tools/issues)
+[**Releases**](https://github.com/Aragamiz/MP14tools/releases) · [**v0.9.7 Release Notes**](./releases/v0.9.7.md) · [**Build Report**](./BUILD-REPORT.md) · [**Issues**](https://github.com/Aragamiz/MP14tools/issues)
 
 <p>
   <a href="https://github.com/Aragamiz/MP14tools/releases"><img src="https://img.shields.io/github/v/release/Aragamiz/MP14tools?style=flat-square&color=3186ff&label=Release" alt="Latest Release" /></a>
-  <img src="https://img.shields.io/badge/Version-0.9.6-0f172a?style=flat-square" alt="Version 0.9.6" />
+  <img src="https://img.shields.io/badge/Version-0.9.7-0f172a?style=flat-square" alt="Version 0.9.7" />
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20x64-1e293b?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/Stack-Rust%20%2B%20egui%20%2B%20Win32-334155?style=flat-square" alt="Tech Stack" />
   <a href="../LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-2563eb?style=flat-square" alt="License: GPL-3.0" /></a>

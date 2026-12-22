@@ -59,6 +59,9 @@ pub struct Shared {
     /// How many background processes the efficiency watcher currently holds in
     /// efficiency mode.
     pub efficiency_count: AtomicUsize,
+    /// Current background EcoQoS target core group (`0` = idle/paused, `1` = E cores,
+    /// `2` = LPE cores, `3` = pure EcoQoS without E/LPE preference).
+    pub eco_bg_target: AtomicU8,
     /// How many processes (including child processes) currently have a P/E/LPE
     /// core scheduling rule applied.
     pub core_rule_count: AtomicUsize,
@@ -107,6 +110,7 @@ impl Shared {
             autostart_toggle_requested: AtomicBool::new(false),
             console_toggle_requested: AtomicBool::new(false),
             efficiency_count: AtomicUsize::new(0),
+            eco_bg_target: AtomicU8::new(0),
             core_rule_count: AtomicUsize::new(0),
             official_osd_state: AtomicU8::new(0),
             xiaomi_perf_mode: AtomicU8::new(0),
@@ -191,6 +195,19 @@ impl Shared {
     /// Number of background processes the watcher holds in efficiency mode.
     pub fn efficiency_count(&self) -> usize {
         self.efficiency_count.load(Ordering::SeqCst)
+    }
+
+    pub fn set_eco_bg_target(&self, code: u8) {
+        self.eco_bg_target.store(code, Ordering::SeqCst);
+    }
+
+    pub fn eco_bg_target_label(&self) -> &'static str {
+        match self.eco_bg_target.load(Ordering::SeqCst) {
+            1 => "E 核优先",
+            2 => "LPE 核优先",
+            3 => "纯 EcoQoS",
+            _ => "未接管",
+        }
     }
 
     pub fn set_core_rule_count(&self, count: usize) {
@@ -432,6 +449,18 @@ pub fn xiaomi_perf_mode_label(mode: u8) -> &'static str {
     }
 }
 
+/// Filter out stale Xiaomi EC performance modes across AC/DC transitions:
+/// `0x0A` (续航省电) only exists on battery (DC), while `0x02` (静谧) only
+/// exists on AC. When power source flips without EC emitting a new `01-16-XX`,
+/// treat the incompatible cached mode as cleared (`0`).
+pub fn effective_xiaomi_perf_mode(raw: u8, on_battery: bool) -> u8 {
+    if (!on_battery && raw == 0x0A) || (on_battery && raw == 0x02) {
+        0
+    } else {
+        raw
+    }
+}
+
 /// Returns `true` when `mode` counts as Xiaomi EC power-saving mode.
 pub fn is_xiaomi_ec_saver(mode: u8, include_silent: bool) -> bool {
     mode == 0x0A || (include_silent && mode == 0x02)
@@ -439,7 +468,7 @@ pub fn is_xiaomi_ec_saver(mode: u8, include_silent: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_xiaomi_ec_saver, xiaomi_perf_mode_label};
+    use super::{effective_xiaomi_perf_mode, is_xiaomi_ec_saver, xiaomi_perf_mode_label};
 
     #[test]
     fn recognizes_xiaomi_ec_saver_modes() {
@@ -451,5 +480,9 @@ mod tests {
         assert!(!is_xiaomi_ec_saver(0x03, true));
         assert!(!is_xiaomi_ec_saver(0x04, true));
         assert_eq!(xiaomi_perf_mode_label(0x0A), "续航省电 (0x0A)");
+        assert_eq!(effective_xiaomi_perf_mode(0x0A, true), 0x0A);
+        assert_eq!(effective_xiaomi_perf_mode(0x0A, false), 0);
+        assert_eq!(effective_xiaomi_perf_mode(0x02, false), 0x02);
+        assert_eq!(effective_xiaomi_perf_mode(0x02, true), 0);
     }
 }
